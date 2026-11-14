@@ -67,6 +67,12 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 - `selftest.py` — 마이크/스피커 없이 파이프라인 점검
 - `live_test.py "질문"` — F8 누르고 가상 케이블로 질문을 말해 실제 경로 점검
 - `logs/hermes-voice.log` — 단계별 시간(ASR, 첫 음성까지, 전체)
+- `hermes_workspace/` — Hermes 스킬이 쓰는 PC 조작 스크립트의 **사본** (실제로 쓰는 건
+  `C:\Users\incho\Documents\Hermes_Workspace\`에 있는 원본). 앱의 바로 실행(열기/닫기/유튜브 채널/최신 동영상)과
+  Hermes 둘 다 이 스크립트를 부른다
+  - `pc_helper.ps1` — `-Mode open | close | channel | latest | shorts | find | sysinfo …`
+  - `list_installed.py` — 앱·게임·사이트 찾기, 열고 창을 맨 앞으로, 유튜브 채널(이름→ID 캐시) 열기
+  - 원본을 고쳤으면 여기로 다시 복사해서 커밋할 것 (`youtube_channels.json` 캐시는 올리지 않음)
 
 ## 의존하는 것
 - Hermes 게이트웨이 API 서버: `%LOCALAPPDATA%\hermes\.env`의 `API_SERVER_KEY` (앱이 실행 시 읽음)
