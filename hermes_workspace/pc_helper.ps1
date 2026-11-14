@@ -26,6 +26,10 @@ if ($Mode -in @("shorts", "latest-shorts")) {                # 숏츠: the chann
     & $py $lister latest "$target" --kind shorts
     exit $LASTEXITCODE
 }
+if ($Mode -in @("size", "disk", "gamesize")) {              # 설치된 게임 용량: -Mode size -Name "크림슨 데저트"
+    & $py $lister size "$target"
+    exit $LASTEXITCODE
+}
 if ($Mode -in @("channel", "youtube-channel")) {            # 채널 페이지: -Mode channel -Name "위폴" | "@handle"
     & $py $lister channel "$target"
     exit $LASTEXITCODE
@@ -46,7 +50,7 @@ if ($Mode -in @("find", "search", "apps", "programs", "installed", "list") -and 
 if ($Mode -in @("apps", "programs", "installed")) { & $py $lister apps; exit $LASTEXITCODE }
 if ($Mode -eq "games") { & $py $lister games; exit $LASTEXITCODE }
 
-$known = @("all", "sysinfo", "topmem", "tabs", "screenshot", "latest", "shorts", "channel")
+$known = @("all", "sysinfo", "topmem", "tabs", "screenshot", "latest", "shorts", "channel", "size")
 if ($Mode -notin $known) {
     "알 수 없는 모드 '$Mode'. 사용법: -Mode sysinfo | topmem | tabs | screenshot [-Process firefox] | " +
     "open -Name <앱/게임/사이트 이름> | close -Name <이름> | find -Name <이름> | games | apps"

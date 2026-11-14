@@ -178,7 +178,10 @@ DEFAULTS = {
                      "가게·맛집·장소를 찾아 달라거나 알려 달라고 하면 그건 추천 요청이다: 기억으로 답하지 말고 반드시 지도나 "
                      "검색 도구로 찾은 뒤, 실제 가게 이름을 두세 곳씩 평점이나 특징과 함께 바로 말해. "
                      "'찾아보겠습니다', '검색이 끝났으니', '이제 ~도 찾아보자' 같은 진행 상황은 말하지 마(앱이 따로 알려 준다). "
-                     "사용자는 화면을 보지 않고 듣기만 한다: 이미지·지도·화면에 표시했다거나 화면을 확인하라는 말은 하지 마.]"),
+                     "사용자는 화면을 보지 않고 듣기만 한다: 이미지·지도·화면에 표시했다거나 화면을 확인하라는 말은 하지 마. "
+                     # 05:24: '방금 전에 이미 확인했는데 같은 질문이네요' + the old wrong name from its earlier reply
+                     "설치된 게임·앱, 열린 창, 용량, 시스템 상태처럼 PC 상태를 물으면 앞에서 답한 적이 있어도 매번 도구로 "
+                     "다시 확인해서 답해. '같은 질문이네요', '방금 확인했는데' 같은 말은 하지 마.]"),
     "max_spoken_sentences": 12,     # a longer answer stops here: '계속' / '더 말해 줘' reads the rest
     "more_prompt": "내용이 더 있는데, 듣고 싶으시면 계속이라고 말해 주세요.",
     "system_prompt": (
@@ -194,6 +197,8 @@ DEFAULTS = {
         "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/Users/incho/Documents/Hermes_Workspace/pc_helper.ps1\" "
         "-Mode open -Name \"<사용자가 말한 이름 그대로>\" 한 번만 실행하라. 유튜브 채널(예: 위폴 채널)에 들어가 달라고 하면 "
         "검색하지 말고 같은 명령을 -Mode channel -Name \"<채널 이름이나 @핸들>\" 로 바로 한 번 실행하라. "
+        "설치된 게임의 용량을 물으면 웹 검색하지 말고 같은 명령을 -Mode size -Name \"<게임 이름>\" 로 실행해 실제 설치 "
+        "용량을 말하라. 게임·앱 이름은 결과에 괄호로 붙은 한국어 이름(예: 크림슨 데저트)으로 말하라. "
         "유튜브 채널이 아닌 특정 페이지에 들어가 달라고 하면 검색 결과를 여는 것으로 끝내지 말고, 먼저 web_search로 그 "
         "페이지의 정확한 주소를 찾은 뒤 같은 명령의 -Name에 그 전체 주소를 넣어 실행하라. "
         "유튜브 채널의 최신 동영상이나 영상을 틀어 달라고 하면(예: 위폴 최신 동영상 틀어 줘) 검색하거나 채널 페이지만 "
@@ -349,10 +354,33 @@ class SpeakerID:
                 log.info("speaker: user found in a 2-s stretch (user %.2f, bg %.2f; whole %.2f/%.2f)",
                          best[0], best[1], su, sb)
                 return True, best[0], best[1]
+        if not ok and len(audio) >= ENGINE_RATE * 3 and len(self.bg) >= 3 and not strict:
+            # The user's words inside a long TV stretch: the whole phrase scores 'TV' (0.66 vs 0.89) and the 2-s rule
+            # above misses it, yet 1.5-s windows over the user's words are clearly theirs. 05:31:46 '마인크래프트는
+            # 용량이 얼마야' was dropped this way. Two such windows: theirs (trim_to_user then cuts the TV off).
+            mine = self._user_windows(audio)
+            if mine >= 2:
+                log.info("speaker: user found in %d 1.5-s windows inside other sound (whole %.2f/%.2f)", mine, su, sb)
+                return True, su, sb
         if not ok and su < CONFIG["speaker_learn_bg_below"]:     # clearly someone else: learn the background
             self.bg = (self.bg + [e])[-self.MAX_BG:]
             self.save()
         return ok, su, sb
+
+    def _user_windows(self, audio: np.ndarray) -> int:
+        """How many 1.5-s windows are clearly the user's (closer to them than to the TV bank by the trim margin)."""
+        win, hop, n = int(1.5 * ENGINE_RATE), ENGINE_RATE // 2, 0
+        for i in range(0, len(audio) - win + 1, hop):
+            try:
+                e = self.embed(audio[i:i + win])
+            except Exception:
+                continue
+            if e is None:
+                continue
+            su, sb = self._sim(e, self.user), self._sim(e, self.bg)
+            if su >= CONFIG["speaker_min_sim"] and su >= sb + CONFIG["speaker_trim_bg_margin"]:
+                n += 1
+        return n
 
     @property
     def active(self) -> bool:
@@ -414,8 +442,9 @@ class SpeakerID:
         mine = [i for i, su, sb in pairs if su >= 0 and su >= sb + CONFIG["speaker_trim_bg_margin"]]
         if not mine:
             return None
-        pad = int(0.5 * ENGINE_RATE)
-        start, end = max(0, mine[0] - pad), min(len(audio), mine[-1] + win + pad)
+        # more room after than before: 0.5 s cut the last syllable ('…알려' heard as '…알고', 05:31)
+        start = max(0, mine[0] - int(0.5 * ENGINE_RATE))
+        end = min(len(audio), mine[-1] + win + int(0.9 * ENGINE_RATE))
         if end - start < 1.5 * ENGINE_RATE:
             return None
         if start > 0 or end < len(audio):
@@ -708,6 +737,9 @@ _ASR_FIXES = [
     (re.compile(r"닫더라고"), "닫으라고"),                 # a command to the assistant, not a story
     (re.compile(r"헤르메즈|허르메스"), "헤르메스"),
     (re.compile(r"(?<![가-힣])유폴(?=\s|$|[.,?!]|채널|의|에서)"), "위폴"),   # the user's channel, misheard (03:22, 04:13 logs)
+    (re.compile(r"크림\s?(?:데저트|디저트)"), "크림슨 데저트"),   # Crimson Desert, heard as 크림데저트 (05:20)
+    (re.compile(r"(?:프로젝트\s?)?(?:존|좀비|촘)\s?보이드"), "프로젝트 좀보이드"),   # heard as '존 보이드' (05:27)
+    (re.compile(r"뭐가인지"), "뭐가 있는지"),                          # '게임 뭐가 있는지' heard as '뭐가인지' (05:31)
     # '재미나이 앱켜주' (04:57): the ASR drops the last vowel of 줘 and glues the verb to 앱
     (re.compile(r"(앱|어플)(?=켜|열어|꺼|닫아|틀어|실행)"), r"\1 "),
     (re.compile(r"(켜|열어|틀어|꺼|닫아|해|들어가|보여|찾아|알려|바꿔|띄워|보내|적어|재생해|실행해)\s?주(?=[.?!]|$)"), r"\1 줘"),
@@ -758,7 +790,40 @@ _MD = [
 ]
 
 
+# Names Hermes keeps writing wrong (it repeats its own earlier replies): fixed before they are spoken or shown.
+_NAME_FIXES = [
+    (re.compile(r"크림\s?(?:데저트|디저트)"), "크림슨 데저트"),          # Crimson Desert (05:20, 05:24)
+    (re.compile(r"프로젝트\s?존\s?보이드|프로젝트\s?좀비\s?보이드"), "프로젝트 좀보이드"),
+    (re.compile(r"(?<![가-힣])유폴(?=\s|$|[.,?!]|채널|의|에서)"), "위폴"),
+]
+
+
+# Sizes and percentages are read with Sino-Korean numbers: Hermes wrote '아홉 기가반' for 9.5GB (05:27), which is
+# heard as wrong. Native numerals right before these units are switched ('아홉 기가반' -> '구 점 오 기가').
+_NATIVE_TO_SINO = {"한": "일", "하나": "일", "두": "이", "둘": "이", "세": "삼", "셋": "삼", "네": "사", "넷": "사",
+                   "다섯": "오", "여섯": "육", "일곱": "칠", "여덟": "팔", "아홉": "구"}
+_NATIVE_NUM = "|".join(sorted(_NATIVE_TO_SINO, key=len, reverse=True))
+_NATIVE_BEFORE_UNIT = re.compile(rf"(?<![가-힣])(열\s?(?:{_NATIVE_NUM})?|{_NATIVE_NUM})\s?(?=(?:기가|메가|테라|킬로바이트|퍼센트))")
+
+
+def _sino_unit(m: re.Match) -> str:
+    w = m.group(1).replace(" ", "")
+    if w.startswith("열"):
+        rest = w[1:]
+        return "십" + (_NATIVE_TO_SINO.get(rest, "") if rest else "") + " "
+    return _NATIVE_TO_SINO[w] + " "
+
+
+def fix_names(text: str) -> str:
+    for pattern, repl in _NAME_FIXES:
+        text = pattern.sub(repl, text)
+    text = _NATIVE_BEFORE_UNIT.sub(_sino_unit, text)
+    text = re.sub(r"(?<=[일이삼사오육칠팔구십])\s?(기가|메가|테라)반", r" 점 오 \1", text)     # '구 기가반' -> '구 점 오 기가'
+    return text
+
+
 def speakable(text: str) -> str:
+    text = fix_names(text)
     for pattern, repl in _MD:
         text = pattern.sub(repl, text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -2250,6 +2315,9 @@ class HermesVoice:
         self.more = []                       # sentences beyond the spoken limit: '계속' reads them
 
         def speak_or_hold(s: str) -> None:
+            if _PLAN_TALK.search(s):             # Hermes thinking out loud: never read to the user
+                log.info("not spoken (Hermes' own plan): %s", s[:120])
+                return
             if voice["spoken_n"] < CONFIG["max_spoken_sentences"] and not self.more:
                 voice["spoken_n"] += 1
                 sentences.put(s)
@@ -2464,7 +2532,9 @@ class HermesVoice:
             self.promised_only = bool(not self.interrupt.is_set() and not error_reply and voice["tool_calls"] == 0
                                       and is_promise(full) and is_action_request(text))
             if full and not self.degenerate:              # a broken '정' is retried, not shown
-                self.show("Hermes", speakable(full))
+                shown = drop_plan_talk(speakable(full))
+                if shown:
+                    self.show("Hermes", shown)
             log.info("turn: first audio %.1fs, total %.1fs, %d chars | %s",
                      first_audio["t"] or -1, time.time() - t0, len(full), speakable(full)[:200])
         return full
@@ -2502,7 +2572,10 @@ class HermesVoice:
             self.turn_note = (self.turn_note + " " + f"[음성 앱 메모: 앱이 먼저 pc_helper -Mode {mode} -Name \"{name}\"을 "
                               f"실행했는데 이렇게 나왔다: {out[:300]}]").strip()
             return False
-        reply = speakable(out.splitlines()[-1] if out else "") or ("열었어요." if mode == "open" else "닫았어요.")
+        if mode == "games":
+            reply = speak_game_list(out)
+        else:
+            reply = speakable(out.splitlines()[-1] if out else "") or ("열었어요." if mode == "open" else "닫았어요.")
         self.say(reply)
         self.show("Hermes", reply)
         # Hermes' conversation should know it happened (it never saw this turn)
@@ -2968,12 +3041,26 @@ def apply_term_fix(text: str, last: str) -> str | None:
     return last.replace(a, b, 1)
 
 
+_GAMES_ASK = re.compile(r"(깔린|깔려\s?있는|설치된|설치돼\s?있는|설치되어\s?있는|있는)\s*게임.*(뭐|뭘|알려|목록|있어|있나|몇)"
+                        r"|게임\s*(목록|리스트)|무슨\s*게임.*(깔려|설치)")
+_SIZE_ASK = re.compile(r"^(?P<name>[가-힣A-Za-z0-9 ]{2,24}?)\s*(?:의\s*)?(?:게임\s*)?(?:용량|크기|설치\s?용량)\s*(?:이|은|는|가)?\s*"
+                       r"(?:얼마|몇|어느\s?정도|어떻게|알려)")
+
+
 def quick_pc_command(text: str) -> tuple[str, str] | None:
     """'유튜브 틀어줘' / '메모장 열어 줘' / '크롬 꺼 줘' -> ('open'|'close', name): the app runs pc_helper itself.
     Hermes took 5-60 s just to decide to call this one command (re-reading its 30k-token conversation).
     '위폴 채널 열어줘' -> ('channel', '위폴'), '위폴 최신 동영상 틀어줘' -> ('latest', '위폴') (04:13: Hermes took 86 s:
     a web search for the address, then a second pass over 5k tokens of results)."""
     t = (text or "").strip()
+    # '여기 컴퓨터에 깔린 게임이 뭐가 있어' / '크림슨 데저트 용량이 얼마야': read from this PC every time (05:24 Hermes
+    # answered from its earlier reply instead, with the old misreading '크림데저트')
+    if _GAMES_ASK.search(t):
+        return "games", ""
+    m = _SIZE_ASK.match(t)
+    if m and not re.search(r"(디스크|드라이브|컴퓨터|메모리|램|하드|ssd)", m.group("name"), re.I):
+        # '존 보이드는 용량이' (05:27): the topic particle is not part of the name
+        return "size", re.sub(r"(?<=[가-힣])(은|는|이|가|의)$", "", m.group("name").strip())
     m = _YT_LATEST.match(t)
     if m and len(m.group("name").split()) <= 3:
         kind = m.group("kind") or m.group("kind2") or ""
@@ -3040,14 +3127,53 @@ def hermes_context_tokens(session_id: str) -> int | None:
     return None
 
 
+_STORE_KO = {"Steam": "스팀", "Epic Games": "에픽게임즈", "Xbox/Microsoft Store": "엑스박스", "기타": "그 밖에"}
+
+
+def speak_game_list(out: str) -> str:
+    """'설치된 게임 5개\n[Steam] Crimson Desert Enhanced(크림슨 데저트), …' -> one spoken sentence with the Korean
+    names ('스팀에는 크림슨 데저트, 프로젝트 좀보이드, 림월드가 있고, 엑스박스에는 마인크래프트 두 가지가 있어요')."""
+    total = re.search(r"설치된 게임 (\d+)개", out)
+    parts = []
+    for store, items in re.findall(r"^\[([^\]]+)\]\s*(.+)$", out, re.M):
+        names = []
+        for item in re.split(r",\s*(?![^()]*\))", items):
+            ko = re.search(r"\(([^()]*[가-힣][^()]*)\)\s*$", item)
+            names.append(ko.group(1) if ko else re.sub(r"\s*\([^)]*\)\s*$", "", item).strip())
+        counted = []
+        for n in dict.fromkeys(names):
+            c = names.count(n)
+            counted.append(f"{n} {ko_normalize.native(c)} 가지" if c > 1 else n)
+        parts.append(f"{_STORE_KO.get(store, store)}에는 {', '.join(counted)}")
+    if not parts:
+        return speakable(out.splitlines()[-1] if out else "") or "게임 목록을 가져오지 못했어요."
+    head = f"설치된 게임은 {total.group(1)}개예요. " if total else ""
+    return head + "가 있고, ".join(parts) + "가 있어요."
+
+
 def run_pc_helper(mode: str, name: str, timeout: int = 60) -> tuple[bool, str]:
-    res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PC_HELPER),
-                          "-Mode", mode, "-Name", name], capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
+    args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PC_HELPER), "-Mode", mode]
+    if name:                                             # 'games' takes no name; an empty -Name is a parse error
+        args += ["-Name", name]
+    res = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
     out = res.stdout.decode("utf-8", "replace").strip()
     return res.returncode == 0, out
 
 
 TIDY_MARK = "정리:"
+# 05:20: '사용자가 컴퓨터에 설치된 게임 목록을 알려달라고 했습니다. 메모리 규칙 2에 따라 .ps1을 games 모드로 호출해야
+# 합니다.' was read aloud - the model's plan, not an answer.
+_PLAN_TALK = re.compile(r"^\s*사용자(가|는|께서)\s.*(했습니다|물어봤습니다|물었습니다|요청했습니다|원합니다|원하고 있습니다)[.]?\s*$"
+                        r"|메모리\s?(규칙|지침)|(규칙|지침)\s?\d+\s?(에\s?따라|대로)|(\.ps1|모드로\s?호출|도구를\s?(호출|사용)해야)"
+                        # 05:27: '음성 앱 메모에서 pchelper가 … 실패한 걸 보면 … 찾아야 합니다', '… 다시 확인해야 합니다'
+                        r"|음성\s?앱\s?메모|pc_?helper|pchelper|피씨\s?헬퍼"
+                        r"|(확인|검색|조회|호출|실행|찾아|찾)(해)?야\s?(합니다|해요|겠습니다|겠어요|한다)")
+
+
+def drop_plan_talk(text: str) -> str:
+    """The answer without Hermes' thinking-out-loud sentences (for the chat bubble; speech skips them one by one)."""
+    parts = re.split(r"(?<=[.?!])\s+", text)
+    return " ".join(p for p in parts if not _PLAN_TALK.search(p)).strip()
 
 _CORRECTION = re.compile(r"[,\s]+(?:아\s+|어\s+)?(?:아니다|아니야|아니고|아니|말고)[,.\s]+")
 _CORRECTION_ACTION = re.compile(r"(열어|켜|틀어|찾아|검색|알려|보여|띄워|재생|닫아|꺼|바꿔|들어가|보내|적어|써|해\s?줘|줘)")

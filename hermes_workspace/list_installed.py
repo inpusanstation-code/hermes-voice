@@ -68,10 +68,12 @@ def steam_entries() -> list[dict]:
                 name = re.search(r'"name"\s+"([^"]+)"', text)
                 appid = re.search(r'"appid"\s+"(\d+)"', text)
                 folder = re.search(r'"installdir"\s+"([^"]+)"', text)
+                size = re.search(r'"SizeOnDisk"\s+"(\d+)"', text)
                 if name and appid and not NOT_GAMES.search(name.group(1)) and appid.group(1) not in seen:
                     seen.add(appid.group(1))
                     out.append({"store": "Steam", "name": name.group(1), "id": appid.group(1),
-                                "dir": str(lib / "steamapps" / "common" / folder.group(1)) if folder else ""})
+                                "dir": str(lib / "steamapps" / "common" / folder.group(1)) if folder else "",
+                                "size": int(size.group(1)) if size else None})
     return sorted(out, key=lambda e: e["name"].lower())
 
 
@@ -119,7 +121,9 @@ def other_games(known: set[str]) -> list[str]:
 
 
 KO_ALIASES = {"림월드": "rimworld", "프로젝트좀보이드": "projectzomboid", "좀보이드": "projectzomboid",
-              "좀비보이드": "projectzomboid", "붉은사막": "crimsondesert", "크림슨데저트": "crimsondesert",
+              "좀비보이드": "projectzomboid", "존보이드": "projectzomboid", "프로젝트존보이드": "projectzomboid",
+              "붉은사막": "crimsondesert", "크림슨데저트": "crimsondesert",
+              "크림데저트": "crimsondesert", "크림슨디저트": "crimsondesert", "크림디저트": "crimsondesert",
               "마인크래프트": "minecraft", "마크": "minecraft", "자바": "java", "데드락": "deadlock",
               "디비니티": "divinity", "폴아웃": "fallout", "발헤임": "valheim"}
 
@@ -146,6 +150,70 @@ def find_game(query: str) -> list[dict]:
         hits = [e for score, e in scored if score >= 0.6][:3]
     exact = [e for e in hits if _key(e["name"]) == q]
     return exact or hits
+
+
+# How the user says them: the agent read 'Crimson Desert' as '크림데저트' (05:20). Shown next to the store name.
+KO_NAMES = {"crimsondesert": "크림슨 데저트", "projectzomboid": "프로젝트 좀보이드", "rimworld": "림월드",
+            "minecraft": "마인크래프트", "valheim": "발헤임", "deadlock": "데드락", "fallout": "폴아웃"}
+
+
+def ko_name(name: str) -> str:
+    """'Crimson Desert Enhanced' -> 'Crimson Desert Enhanced(크림슨 데저트)'."""
+    k = re.sub(r"[^0-9a-z]", "", name.lower())
+    ko = next((v for en, v in KO_NAMES.items() if en in k), None)
+    return f"{name}({ko})" if ko else name
+
+
+def _gb(n: int) -> str:
+    return f"{n / 1024 ** 3:.1f}GB" if n >= 1024 ** 3 else f"{n / 1024 ** 2:.0f}MB"
+
+
+def _measure(g: dict) -> int:
+    """Bytes on disk: Steam's SizeOnDisk, else the install folder walked."""
+    size = g.get("size") or 0
+    if not size and g.get("dir") and os.path.isdir(g["dir"]):
+        for root, _dirs, files in os.walk(g["dir"]):
+            for f in files:
+                try:
+                    size += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+    return size
+
+
+def game_size(query: str) -> int:
+    """How much disk an installed game really takes: Steam's own SizeOnDisk, else the folder is measured.
+    The agent used to web-search a store page ('약 150GB') for a game that is right here (05:20 '크림슨 데저트')."""
+    hits = find_game(query)
+    if not hits:
+        print(f"'{query}'와 맞는 설치된 게임이 없어요. 설치된 게임: " + ", ".join(e["name"] for e in all_entries()))
+        return 1
+    if len(hits) > 1:
+        # two editions of one game (Minecraft for Windows + Java): give both instead of asking (05:32, the
+        # question went to the agent and took 35 s)
+        parts = []
+        for e in hits[:4]:
+            s = _measure(e)
+            label = re.sub(r"^.*?\bfor\b\s*", "", e["name"]) if " for " in e["name"] else e["name"].split("- ")[-1]
+            parts.append(f"{label} {_gb(s)}" if s else f"{label} 용량 확인 불가")
+        said = (re.search(r"\(([^()]+)\)$", ko_name(hits[0]["name"])) or [None, hits[0]["name"]])[1]
+        print(f"{said}는 {len(hits)}개 설치돼 있어요: " + ", ".join(parts) + ".")
+        return 0
+    g = hits[0]
+    size = _measure(g)
+    if not size:
+        print(f"{g['name']}의 설치 폴더를 찾지 못해서 용량을 잴 수 없어요.")
+        return 1
+    drive = os.path.splitdrive(g["dir"])[0] or "C:"
+    ko = ko_name(g["name"])
+    said = re.search(r"\(([^()]+)\)$", ko).group(1) if ko != g["name"] else g["name"]   # the name as spoken
+    try:
+        import shutil
+        free = shutil.disk_usage(drive + "\\").free
+        print(f"{said}, {drive[0]} 드라이브에 {_gb(size)} 설치돼 있어요. 그 드라이브 남은 공간은 {_gb(free)}예요.")
+    except OSError:
+        print(f"{said}, {_gb(size)} 설치돼 있어요.")
+    return 0
 
 
 def processes_in(folder: str) -> list[str]:
@@ -770,7 +838,7 @@ def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", nargs="?", default="games",
-                    choices=["games", "apps", "launch", "open", "close", "latest", "channel"])
+                    choices=["games", "apps", "launch", "open", "close", "latest", "channel", "size"])
     ap.add_argument("name", nargs="?", default="")
     ap.add_argument("--filter", default="")
     ap.add_argument("--dry-run", action="store_true")
@@ -786,6 +854,8 @@ def main() -> None:
         sys.exit(youtube_latest(a.name or a.filter, a.dry_run, a.kind))
     if a.mode == "channel":
         sys.exit(youtube_channel(a.name or a.filter, a.dry_run))
+    if a.mode == "size":
+        sys.exit(game_size(a.name or a.filter))
     if a.mode == "apps":
         apps = [e for e in uninstall_entries() if a.filter.lower() in (e["name"] + e["publisher"]).lower()]
         print(f"설치된 프로그램 {len(apps)}개" + (f" ('{a.filter}' 포함)" if a.filter else ""))
@@ -798,7 +868,7 @@ def main() -> None:
     print(f"설치된 게임 {total}개")
     for label, items in (("Steam", steam), ("Epic Games", epic), ("Xbox/Microsoft Store", xbox), ("기타", others)):
         if items:
-            print(f"[{label}] " + ", ".join(items))
+            print(f"[{label}] " + ", ".join(ko_name(i) for i in items))
 
 
 if __name__ == "__main__":
