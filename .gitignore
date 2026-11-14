@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local state and personal data (never commit)
+# volume, bubble position, last conversation id
+config.json
+# enrolled voice embeddings (biometric)
+speaker_profile.json
+# recordings of what was said, conversation logs, crash log
+logs/
+
+# Generated voice samples (tts_samples.py makes them again)
+samples/*.wav
