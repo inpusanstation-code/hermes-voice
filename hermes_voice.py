@@ -34,6 +34,7 @@ import numpy as np
 import pystray
 import sounddevice as sd
 import tkinter as tk
+from tkinter import ttk
 from PIL import Image, ImageDraw
 from pynput import keyboard
 from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures
@@ -50,6 +51,9 @@ DEFAULTS = {
     "hotkey": "f8",
     "wake_threshold": 0.6,          # openWakeWord score a frame must clear (higher = stricter)
     "wake_confirm_frames": 2,       # consecutive frames over threshold to fire (a real call is only 2-3 frames over)
+    "wake_user_min": 0.6,           # a wake clip below this to the enrolled voice...
+    "wake_tv_margin": 0.1,          # ...and this much closer to the TV bank is the TV: ignored
+    "wake_retry_sec": 10,           # a second call within this after an ignored one always starts
     "silence_sec": 1.2,             # end of utterance after this much silence
     "first_listen_sec": 7,          # after wake: wait this long for speech to start
     "followup_sec": 8,              # after an answer: wait this long for a follow-up
@@ -84,6 +88,13 @@ DEFAULTS = {
     "turn_stall_sec": 120,
     "stall_retry_notice": "헤르메스가 너무 오래 응답이 없어서, 새 대화로 다시 해 볼게요.",
     "stop_ack": "네, 멈출게요.",
+    "approval_wait_sec": 30,        # '실행할까요?': wait this long for 응/아니 (15 s ran out while the TV talked)
+    # A request that has not started answering after this long moves to the background: the user can talk about
+    # other things, the top '작업' panel shows what it is doing, and the answer is announced when it is ready.
+    "background_after_sec": 20,
+    "background_notice": "그건 계속 찾아보고 있을게요. 다 되면 알려 드릴게요. 그동안 다른 것도 말씀하셔도 돼요.",
+    "background_give_up_sec": 600,  # a background job running this long in all is dropped and reported
+    "background_idle_sec": 150,     # ...or showing no sign of life (text, tool) for this long
     "escalation_offer": ("상위 모델에게 해결을 맡길까요? 맡긴다면 클로드 코드와 오픈코드 중 어디로, "
                          "페이블, 오퍼스, 소네트, 하이쿠 중 어떤 모델로 할지 말해 주세요."),
     "min_voiced_sec": 0.35,         # utterances with less voiced audio are treated as noise
@@ -131,6 +142,9 @@ DEFAULTS = {
                                     # the phrase is cut to them, and a capture ends once they stop (TV still going)
     "speaker_window_sim_busy": 0.68,  # while we speak/think, a 2-s stretch must be this close to the user
     "speaker_listen_sim": 0.68,     # while waiting for the user's reply this much is enough (TV reached 0.64-0.67)
+    "speaker_reply_sim": 0.66,      # a short phrase with a window this close is written down; kept only if it is a reply
+    "speaker_strong_sim": 0.66,     # a 'clearly the user' 1.5-s window: this close to them...
+    "speaker_strong_margin": 0.08,  # ...and this much closer to them than to the TV bank
     "speaker_learn_bg_below": 0.52, # only phrases this unlike the user are learned as background (was 0.6)
     "speaker_trim_bg_margin": 0.05,  # a 1.5-s stretch is 'the user' when this much closer to them than to the TV bank
     "speaker_edge_sim": 0.57,       # trimming only removes edge stretches below this (TV alone scores 0.50-0.56)
@@ -181,7 +195,12 @@ DEFAULTS = {
                      "사용자는 화면을 보지 않고 듣기만 한다: 이미지·지도·화면에 표시했다거나 화면을 확인하라는 말은 하지 마. "
                      # 05:24: '방금 전에 이미 확인했는데 같은 질문이네요' + the old wrong name from its earlier reply
                      "설치된 게임·앱, 열린 창, 용량, 시스템 상태처럼 PC 상태를 물으면 앞에서 답한 적이 있어도 매번 도구로 "
-                     "다시 확인해서 답해. '같은 질문이네요', '방금 확인했는데' 같은 말은 하지 마.]"),
+                     "다시 확인해서 답해. '같은 질문이네요', '방금 확인했는데' 같은 말은 하지 마. "
+                     # 17:09-17:16 PC quote: old prices from memory, 'RTX 사십 육', and '견적 짜드리겠습니다' with no tool
+                     "가격·견적·시세를 물으면 기억이나 예전 검색으로 답하지 말고 반드시 지금 웹 검색으로 현재 가격을 찾아서, "
+                     "부품마다 이름과 가격을 말하고 마지막에 합계를 말해. 해 주겠다고 말했으면 같은 답 안에서 바로 도구를 써서 "
+                     "끝까지 해. '짜드리겠습니다', '확인 중입니다'로 답을 끝내지 마. "
+                     "제품 모델명의 숫자(RTX 4060, DDR5, i7-14700 같은)는 한글로 풀지 말고 아라비아 숫자 그대로 써.]"),
     "max_spoken_sentences": 12,     # a longer answer stops here: '계속' / '더 말해 줘' reads the rest
     "more_prompt": "내용이 더 있는데, 듣고 싶으시면 계속이라고 말해 주세요.",
     "system_prompt": (
@@ -255,6 +274,59 @@ STATE_COLOR = {IDLE: (110, 110, 120), LISTENING: (40, 170, 90), THINKING: (230, 
 
 class Cancelled(Exception):
     pass
+
+
+class Detached(Exception):
+    """The foreground turn handed its Hermes request to the background (it keeps streaming)."""
+
+
+TOOL_STATUS = [(r"web_search|web_extract|search", "🔍 웹 검색 중"), (r"^browser", "🌐 웹 페이지 보는 중"),
+               (r"korea_map|maps?\b", "🗺 지도 찾는 중"), (r"terminal|pc_helper|powershell", "💻 명령 실행 중"),
+               (r"escalate", "🧑‍💻 상위 모델에게 맡기는 중"), (r"read_file|search_files", "📄 파일 보는 중"),
+               (r"write_file|patch", "✏️ 파일 고치는 중")]
+
+
+class Job:
+    """One Hermes request, streamed by its own thread. In the foreground run_turn speaks it as it comes; in the
+    background it keeps collecting while the user talks about something else, and is announced when done.
+    Its fields drive the top '작업' panel, so the user can see whether anything is really happening."""
+
+    def __init__(self, request: str, session_id: str) -> None:
+        self.id = uuid.uuid4().hex[:6]
+        self.request, self.session_id = request, session_id
+        self.label = request                             # what the user asked (a re-ask keeps the original)
+        self.t0 = self.last = time.time()
+        self.q: queue.Queue = queue.Queue()               # events for the foreground consumer
+        self.text = ""                                   # everything Hermes wrote so far
+        self.tool_calls = 0
+        self.status = "🤔 생각 중"
+        self.background = False
+        self.cancelled = False
+        self.finished = False
+        self.announced = False
+        self.error: BaseException | None = None
+        self.resp = None
+        self.nudged = False                              # re-asked once after a promise-only answer
+
+    def touch(self, status: str | None = None) -> None:
+        self.last = time.time()
+        if status:
+            self.status = status
+
+    def tool_status(self, event: dict) -> str:
+        probe = f"{event.get('tool', '')} {event.get('label', '')}"
+        return next((s for p, s in TOOL_STATUS if re.search(p, probe, re.I)), f"🔧 도구 사용 중 ({event.get('tool', '')})")
+
+
+def short_request(text: str) -> str:
+    """A request as it is repeated back: '최근 미국 에너지 섹터 주식 뉴스…' (first ~28 chars, no trailing period)."""
+    t = re.sub(r"\s+", " ", (text or "").strip()).rstrip(".?!")
+    return t if len(t) <= 28 else t[:28].rstrip() + "…"
+
+
+class JobEvent:
+    def __init__(self, kind: str, job: Job, payload: dict | None = None) -> None:
+        self.kind, self.job, self.payload = kind, job, payload or {}
 
 
 class SpeakerID:
@@ -367,9 +439,36 @@ class SpeakerID:
             self.save()
         return ok, su, sb
 
+    def maybe_user(self, audio: np.ndarray) -> bool:
+        """A short phrase with one window that could be the user (close to them and about as close as to the TV):
+        worth writing down to see if it is a reply. TV-only phrases score 0.50-0.62 on 'user' here."""
+        if not self.active:
+            return False
+        win = int(1.5 * ENGINE_RATE)
+        if len(audio) < win:
+            spans = [audio]
+        else:
+            spans = [audio[i:i + win] for i in range(0, len(audio) - win + 1, ENGINE_RATE // 2)]
+        for s in spans:
+            try:
+                e = self.embed(s)
+            except Exception:
+                continue
+            if e is None:
+                continue
+            su, sb = self._sim(e, self.user), self._sim(e, self.bg)
+            if su >= CONFIG["speaker_reply_sim"] and su >= sb - 0.03:
+                return True
+        return False
+
     def _user_windows(self, audio: np.ndarray) -> int:
-        """How many 1.5-s windows are clearly the user's (closer to them than to the TV bank by the trim margin)."""
-        win, hop, n = int(1.5 * ENGINE_RATE), ENGINE_RATE // 2, 0
+        """How many 1.5-s windows are clearly the user's. 'Clearly' = >= 0.66 to the user AND 0.08 over the TV bank:
+        with the looser 0.60 / 0.05 a male TV voice scored 4 windows (17:31 '기아 타이거즈…' answered as a request);
+        the user's own phrases inside TV score 4-5 such windows, that TV line 0."""
+        return len(self._strong_windows(audio))
+
+    def _strong_windows(self, audio: np.ndarray) -> list[int]:
+        win, hop, out = int(1.5 * ENGINE_RATE), ENGINE_RATE // 2, []
         for i in range(0, len(audio) - win + 1, hop):
             try:
                 e = self.embed(audio[i:i + win])
@@ -378,9 +477,19 @@ class SpeakerID:
             if e is None:
                 continue
             su, sb = self._sim(e, self.user), self._sim(e, self.bg)
-            if su >= CONFIG["speaker_min_sim"] and su >= sb + CONFIG["speaker_trim_bg_margin"]:
-                n += 1
-        return n
+            if su >= CONFIG["speaker_strong_sim"] and su >= sb + CONFIG["speaker_strong_margin"]:
+                out.append(i)
+        return out
+
+    def trim_strict(self, audio: np.ndarray) -> np.ndarray | None:
+        """Only the stretch around the clearly-user windows (for a phrase the TV kept open for 30 s)."""
+        mine = self._strong_windows(audio)
+        if not mine:
+            return None
+        win = int(1.5 * ENGINE_RATE)
+        start = max(0, mine[0] - int(0.5 * ENGINE_RATE))
+        end = min(len(audio), mine[-1] + win + int(0.9 * ENGINE_RATE))
+        return audio[start:end]
 
     @property
     def active(self) -> bool:
@@ -740,6 +849,7 @@ _ASR_FIXES = [
     (re.compile(r"크림\s?(?:데저트|디저트)"), "크림슨 데저트"),   # Crimson Desert, heard as 크림데저트 (05:20)
     (re.compile(r"(?:프로젝트\s?)?(?:존|좀비|촘)\s?보이드"), "프로젝트 좀보이드"),   # heard as '존 보이드' (05:27)
     (re.compile(r"뭐가인지"), "뭐가 있는지"),                          # '게임 뭐가 있는지' heard as '뭐가인지' (05:31)
+    (re.compile(r"(티비|TV|tv|텔레비)\s?수리"), r"\1 소리"),            # 'TV 소리를 왜 받아들이냐' heard as 'TV 수리' (04:32)
     # '재미나이 앱켜주' (04:57): the ASR drops the last vowel of 줘 and glues the verb to 앱
     (re.compile(r"(앱|어플)(?=켜|열어|꺼|닫아|틀어|실행)"), r"\1 "),
     (re.compile(r"(켜|열어|틀어|꺼|닫아|해|들어가|보여|찾아|알려|바꿔|띄워|보내|적어|재생해|실행해)\s?주(?=[.?!]|$)"), r"\1 줘"),
@@ -795,6 +905,9 @@ _NAME_FIXES = [
     (re.compile(r"크림\s?(?:데저트|디저트)"), "크림슨 데저트"),          # Crimson Desert (05:20, 05:24)
     (re.compile(r"프로젝트\s?존\s?보이드|프로젝트\s?좀비\s?보이드"), "프로젝트 좀보이드"),
     (re.compile(r"(?<![가-힣])유폴(?=\s|$|[.,?!]|채널|의|에서)"), "위폴"),
+    # CPU names: 'i7-14700' was read '아이칠-만 사천칠백'
+    (re.compile(r"(?<![A-Za-z])[iI]3[-\s]?(?=\d)"), "아이쓰리 "), (re.compile(r"(?<![A-Za-z])[iI]5[-\s]?(?=\d)"), "아이파이브 "),
+    (re.compile(r"(?<![A-Za-z])[iI]7[-\s]?(?=\d)"), "아이세븐 "), (re.compile(r"(?<![A-Za-z])[iI]9[-\s]?(?=\d)"), "아이나인 "),
 ]
 
 
@@ -814,9 +927,23 @@ def _sino_unit(m: re.Match) -> str:
     return _NATIVE_TO_SINO[w] + " "
 
 
+_TOOL_MARKUP = re.compile(r"<\s*/?\s*(?:function|parameter|tool_call|tool_use|invoke)\b", re.I)
+
+
+def cut_tool_markup(text: str) -> str:
+    """A tool call the model wrote as text ('… 보겠습니다. < <function= <parameter= </parameter') is never read:
+    everything from the first tag on is dropped (18:05 it was read aloud)."""
+    m = _TOOL_MARKUP.search(text or "")
+    return (text[:m.start()].rstrip(" <") if m else text) if text else text
+
+
 def fix_names(text: str) -> str:
+    text = cut_tool_markup(text)
     for pattern, repl in _NAME_FIXES:
         text = pattern.sub(repl, text)
+    # the local Qwen sometimes slips Chinese into Korean ('…알려주시면升级 가능 여부', 17:49)
+    text = text.replace("升级", "업그레이드 ").replace("确认", "확인").replace("推荐", "추천")
+    text = re.sub(r"(?<![(（])[一-鿿]{1,6}(?![^(（]*[)）])", "", text)   # Hanzi left outside parentheses
     text = _NATIVE_BEFORE_UNIT.sub(_sino_unit, text)
     text = re.sub(r"(?<=[일이삼사오육칠팔구십])\s?(기가|메가|테라)반", r" 점 오 \1", text)     # '구 기가반' -> '구 점 오 기가'
     return text
@@ -1028,6 +1155,15 @@ class HermesVoice:
         self.degenerate = False         # Hermes answered with a lone '네'/'메': retry in a fresh conversation
         self.stalled = False            # Hermes sent nothing for turn_stall_sec: retry in a fresh conversation
         self.keep_rule_line = False     # this request's chat line came from a '아니/말고' fix: keep it
+        self.awaiting_approval = False  # '실행할까요?' asked: an answer buried in TV sound is read by its words
+        self.wake_checking = False      # a 'Hey Hermes' is being checked against the user's voice
+        self.last_wake_reject = 0.0     # when a wake was ignored as the TV (a second call soon after always starts)
+        self.last_channel = ""          # last YouTube channel opened ('여기서 최신 동영상 틀어줘' means this one)
+        self.jobs: list[Job] = []       # Hermes requests in flight (foreground and background), newest last
+        self.job_q: queue.Queue = queue.Queue()   # background job finished / needs approval -> the session loop
+        self.detach_request = False     # the user started a new request while we were thinking: background it
+        self.detached = False           # the last run_turn handed its request to the background
+        self.side_session: str | None = None      # foreground conversation while the main one is busy
         self.recent: collections.deque = collections.deque(maxlen=4)   # (request, answer): carried into a new
                                                                          # conversation when we roll over
         self.end_after_turn = False     # a game started (Strata stopped): close the conversation after this turn
@@ -1220,12 +1356,43 @@ class HermesVoice:
         self.wake_streak = self.wake_streak + 1 if over else 0
         self.wake_peak = max(getattr(self, "wake_peak", 0.0), peak)
         if self.wake_streak >= CONFIG["wake_confirm_frames"]:
+            peak_now = self.wake_peak
             self.wake_streak, self.wake_peak = 0, 0.0
-            log.info("wake word detected")
-            self.start_session()
+            if self.session_thread and self.session_thread.is_alive() or self.wake_checking:
+                return                                    # already starting / talking
+            log.info("wake word detected (peak %.2f)", peak_now)
+            self.wake_checking = True
+            clip = np.concatenate(self.ring[-20:]) if self.ring else None       # the last ~1.6 s
+            threading.Thread(target=self.verify_wake, args=(clip,), daemon=True).start()
         elif peak < 0.1 and self.wake_peak >= 0.3:          # a call that didn't quite make it: log for tuning
             log.info("wake word near miss (peak %.2f, threshold %.2f)", self.wake_peak, CONFIG["wake_threshold"])
             self.wake_peak = 0.0
+
+    def verify_wake(self, clip: np.ndarray | None) -> None:
+        """'Hey Hermes' heard: is it the user, or the TV? 19:16-19:38 the TV woke us 9 times in 22 minutes (every
+        phrase afterwards scored user 0.45-0.50 vs TV 0.98). A wake that sounds clearly like the TV is ignored;
+        calling twice within wake_retry_sec always starts (so a real call is never locked out), as does F8."""
+        try:
+            start = True
+            if clip is not None and self.speaker.active and len(clip) >= int(0.8 * ENGINE_RATE):
+                e = self.speaker.embed(clip.astype(np.float32))
+                if e is not None:
+                    su, sb = self.speaker._sim(e, self.speaker.user), self.speaker._sim(e, self.speaker.bg)
+                    tv = su < CONFIG["wake_user_min"] and sb >= su + CONFIG["wake_tv_margin"]
+                    retry = time.time() - self.last_wake_reject < CONFIG["wake_retry_sec"]
+                    log.info("wake check: user %.2f, background %.2f -> %s", su, sb,
+                             "TV (ignored)" if tv and not retry else ("called again: start" if tv else "user"))
+                    save_utterance(clip, "", "wake-tv" if tv else "wake-user")
+                    if tv and not retry:
+                        self.last_wake_reject = time.time()
+                        start = False
+            if start:
+                self.start_session()
+        except Exception:
+            log.exception("wake check failed - starting anyway")
+            self.start_session()
+        finally:
+            self.wake_checking = False
 
     def check_barge(self, rms: float) -> None:
         """While Hermes speaks or thinks: start a capture as soon as the user clearly talks over the echo."""
@@ -1434,8 +1601,32 @@ class HermesVoice:
         if self.state == IDLE:                            # the conversation ended meanwhile
             self.input_status("💤 F8 또는 \"Hey Hermes\"로 불러 주세요")   # not left at '받아 적는 중…'
             return
-        ok, su, sb = self.speaker.check(audio, lenient=not self.barge_ok,
-                                        strict=bool(self.barge_ok or seg.get("busy_at_start")))
+        # strict only while we are still talking NOW: a reply that began on our last word but is judged after we
+        # stopped is an answer, not an interruption (16:55 '계속' x2 dropped as 'not the user' under the strict rule)
+        ok, su, sb = self.speaker.check(audio, lenient=not self.barge_ok, strict=bool(self.barge_ok))
+        pre_text = None
+        if not ok and self.awaiting_approval:
+            # waiting for 응/아니 to '실행할까요?': read it by its words even inside TV sound (18:02 '어 실행해, 그래 실행'
+            # was in a 30-s TV stretch with no clearly-user window, and the request was denied by timeout)
+            try:
+                heard = transcribe(self.speaker.trim_to_user(audio))
+            except RuntimeError:
+                heard = ""
+            if approval_intent(heard, clear_only=True):
+                log.info("input: approval answer kept on its words (user %.2f, background %.2f): %s", su, sb, heard)
+                ok, pre_text = True, heard
+        if not ok and not self.barge_ok and len(audio) < 7 * ENGINE_RATE and self.speaker.maybe_user(audio):
+            # A short phrase that sounds a bit like the user while we wait for their answer: 1.5-s windows mix the
+            # TV into a 0.8-s '계속' (0.70 vs 0.69). Write it down and keep it only if it is an answer or a command.
+            try:
+                pre_text = transcribe(self.speaker.trim_to_user(audio))
+            except RuntimeError:
+                pre_text = ""
+            if is_reply_like(pre_text):
+                log.info("input: short reply kept on its words (user %.2f, background %.2f): %s", su, sb, pre_text)
+                ok = True
+            else:
+                log.info("input: sounded a bit like the user but is not a reply (%s) - ignored", pre_text[:60])
         if not ok:
             self.last_reject_t = time.time()
             log.info("input: not the user (user %.2f, background %.2f) - ignored %.1fs", su, sb,
@@ -1446,7 +1637,7 @@ class HermesVoice:
         raw, audio = audio, self.speaker.trim_to_user(audio)
         t = time.time()
         try:
-            text = transcribe(audio)
+            text = pre_text if pre_text else transcribe(audio)
         except RuntimeError as exc:                      # 'no speech was heard': a noise, not words
             log.info("input: no words in %.1fs (%s)", len(audio) / ENGINE_RATE, exc)
             self.input_status("👂 듣고 있어요")
@@ -1474,29 +1665,74 @@ class HermesVoice:
             self.input_status("👂 듣고 있어요")
             return
         if seg.get("too_long") and len(norm(text)) > 60:
-            log.warning("runaway phrase (%.0fs, %d chars) ignored", len(audio) / ENGINE_RATE, len(norm(text)))
-            self.input_status("🚫 주변 소리가 섞인 긴 소리 — 무시")
-            return
-        self.show("나", clean_utterance(text))                   # the chat shows what will actually be sent
+            # The TV kept the phrase open for 30 s. Before dropping it, cut down to the clearly-user windows only:
+            # 17:32 '아니 아니 그거는 내가 한 소리가냐, 티비 소리야 무시하라고' was dropped whole (76 chars with TV).
+            core = self.speaker.trim_strict(raw)
+            short = ""
+            if core is not None and len(core) < len(audio):
+                try:
+                    short = transcribe(core)
+                except RuntimeError:
+                    short = ""
+            if short and len(norm(short)) > 60:
+                # still long (the user spoke before AND after a TV stretch): the opening sentences are theirs
+                lead, n = [], 0
+                for s in re.split(r"(?<=[.?!])\s+", short.strip()):
+                    if lead and n + len(norm(s)) > 45:
+                        break
+                    lead.append(s)
+                    n += len(norm(s))
+                short = " ".join(lead)
+            if short and len(norm(short)) <= 60:
+                log.info("runaway phrase cut to the user's part: %r -> %r", text[:80], short)
+                text = short
+            else:
+                log.warning("runaway phrase (%.0fs, %d chars) ignored", len(audio) / ENGINE_RATE, len(norm(text)))
+                self.input_status("🚫 주변 소리가 섞인 긴 소리 — 무시")
+                return
         if not busy:                                     # we are listening: that's the next request
+            self.show("나", clean_utterance(text))               # the chat shows what will actually be sent
             self.input_status("✅ 들었어요")
             self.text_q.put(text)
             return
+        decision = barge_intent(text)
+        if decision == "interrupt" and su < CONFIG["speaker_accept_sim"] and not is_directed_at_us(text):
+            # 18:33-18:34: four TV lines in a voice close to the user's ('가축이라서 그렇다고요', '군대 모습이 있길래…')
+            # each cut off '에너지 섹터 뉴스 정리해 줘'. While we work, only a command, a correction, a stop or words
+            # said to us interrupt; TV chatter is dropped and the work goes on.
+            log.info("input over the app: not said to us (user %.2f) - ignored: %s", su, text[:80])
+            self.input_status("📺 TV 소리 같아서 무시했어요")
+            return
         if not CONFIG["voice_barge"]:                    # no interrupting: answer it after this reply
+            self.show("나", clean_utterance(text))
             log.info("input over the app, queued: %s", text)
             self.input_status("⏸ 지금 답이 끝나면 처리할게요")
             self.text_q.put(text)
             return
-        decision = barge_intent(text)
         log.info("input over the app judged: %s | %s", decision, text)
         if decision in ("continue", "ignore"):
             self.input_status("👍 맞장구 — 계속 말할게요")
             return
+        self.show("나", clean_utterance(text))
         if decision == "stop":
             self.input_status("✋ 멈췄어요")
             self.barge_in()
             return
         ctx = self.turn_ctx                              # a question / correction: stop and answer that
+        if is_not_called(text):                          # '안 불렀다고': stop what we're doing, the loop ends it
+            self.input_status("🙇 잘못 들었네요 — 들어갈게요")
+            self.text_q.put(text)
+            self.barge_in()
+            return
+        if ctx and not ctx["said"] and not is_correction(text) and not self.awaiting_approval:
+            # A NEW request while we are still working on the last one (nothing answered yet): keep that one
+            # running in the background and take this one now, instead of throwing the first away.
+            log.info("input over the app: new request while working - previous one goes to the background: %s",
+                     text[:80])
+            self.input_status("⏩ 하던 작업은 계속 — 이 말 먼저 들을게요")
+            self.detach_request = True
+            self.text_q.put(text)
+            return
         if ctx:
             said = " ".join(ctx["said"])[-300:]
             self.barge_note = (
@@ -1532,9 +1768,17 @@ class HermesVoice:
                 pass
             if self.interrupt.is_set():
                 return None
+            self.reap_jobs()
+            if not self.job_q.empty() and not (self.seg and self.seg.get("started")) and not self.worker_busy:
+                return self.job_q.get_nowait()           # a background answer is ready (user not mid-sentence)
             now = time.time()
             if (self.seg is not None and self.seg.get("started")) or self.worker_busy or not self.seg_q.empty():
                 deadline = min(hard_stop, max(deadline, now + 1.0))
+            if now > deadline and self.running_background():
+                # don't end the conversation while a request is still being worked on: its answer comes here
+                deadline, hard_stop = now + 5, now + 35
+                self.input_status("⏳ 작업 진행 중 — 그동안 말씀하셔도 돼요")
+                continue
             if now > deadline:
                 log.info("no phrase heard in %.0fs (noise floor %.0f, speech threshold %.0f)",
                          timeout, self.noise_floor, self.speech_threshold())
@@ -1782,7 +2026,9 @@ class HermesVoice:
         log.info("session start %s", session_id)
         self.drain_input()                                 # nothing left over from the last conversation
         self.play(BEEP_START)
-        self.say(random.choice(CONFIG["greetings"]))      # greet instead of silently waiting
+        if self.job_q.empty():
+            self.say(random.choice(CONFIG["greetings"]))  # greet instead of silently waiting
+        # (called back to report a finished background job: hear() hands that over first)
         timeout, first, misses = CONFIG["first_listen_sec"], True, 0
         try:
             while True:
@@ -1797,6 +2043,11 @@ class HermesVoice:
                     if misses >= 1:                          # repeated: explain cause + fix once
                         self.say(explain_error(exc))
                         break
+                if isinstance(text, JobEvent):               # a background request finished / needs approval
+                    self.handle_job_event(text)
+                    timeout = CONFIG["followup_sec"]
+                    first = False
+                    continue
                 if text is None or self.interrupt.is_set():
                     if text is None and not self.interrupt.is_set():
                         # never vanish with a bare beep: say that we're going quiet and how to come back
@@ -1818,6 +2069,22 @@ class HermesVoice:
                     save_settings(last_session_id=session_id, last_session_at=time.time())
                     restart_app()
                 if self.handle_speaker(text):
+                    continue
+                if is_not_called(text):                   # '안 불렀다고' / '그건 티비 소리라고': our mistake
+                    log.info("user says we were not called: %s", text)
+                    self.cancel_jobs("not called")
+                    self.say("아, 제가 잘못 들었네요. 들어갈게요.")
+                    break
+                if (is_tv_like(text) or not looks_like_request(text)) and not self.awaiting_model and \
+                        not self.awaiting_voice:
+                    # 04:30 '내 내가 봉쇄했는데', TV dialogue: not a question, not a command, not said to us
+                    log.info("not a request (not sent to Hermes): %s", text)
+                    self.input_status("📺 요청이 아닌 것 같아서 넘겼어요")
+                    continue
+                if self.running_background() and re.search(
+                        r"((작업|찾던|아까|그거|백그라운드).*(취소|그만|멈춰|중단|관둬))|((취소|중단)해.*(작업|찾던))", text):
+                    self.cancel_jobs(f"by voice: {text[:60]}")
+                    self.say("진행 중이던 작업을 취소했어요.")
                     continue
                 if is_stop_request(text):                 # '그만해 때려쳐': stop here, never a request to Hermes
                     log.info("stop by voice (not sent to Hermes): %s", text)
@@ -1910,7 +2177,14 @@ class HermesVoice:
                     continue
                 if raw_note:
                     self.turn_note = (self.turn_note + " " + raw_note).strip()
-                answer = self.run_turn(request, session_id)
+                self.detached = False
+                answer = self.run_turn(request, self.session_for_request(session_id))
+                if self.detached:                        # still running in the background: listen again now
+                    self.detached = False
+                    self.last_request = request
+                    self.recent.append((request, "백그라운드에서 작업 중"))
+                    timeout = CONFIG["followup_sec"]
+                    continue
                 if self.stalled:
                     # Hermes went silent (03:48: 5 min compacting a 45k-token history). Retry once, fresh.
                     self.stalled = False
@@ -1946,12 +2220,20 @@ class HermesVoice:
                     # 122 messages / 42k tokens: every interrupted turn made the local model re-read all of it
                     # (78 s of '잠시만요'). Start a new conversation, keeping the last exchange.
                     session_id = self.fresh_session(f"{self.session_turns} turns")
-                if self.promised_only and not self.interrupt.is_set():
-                    self.promised_only = False           # it said it would do it but did nothing: make it act, once
-                    log.warning("promise without action: %r -> asking to actually do it", answer[:80])
-                    answer = self.run_turn(f"방금 '{answer[:80]}'라고만 하고 실제로는 아무것도 실행하지 않았어. "
-                                           f"원래 요청 '{text[:120]}'을 지금 도구로 실제로 실행하고, 결과만 짧게 말해 줘.",
+                tries = 0
+                while self.promised_only and not self.interrupt.is_set() and tries < 2:
+                    # it said it would do it but did nothing (17:22: twice in a row, then the app went quiet)
+                    self.promised_only = False
+                    tries += 1
+                    log.warning("promise without action (%d): %r -> asking to actually do it", tries, answer[:80])
+                    answer = self.run_turn(f"방금 '{answer[-160:]}'라고 말해 놓고 도구를 하나도 쓰지 않고 끝냈어. 그 말한 "
+                                           f"일을 지금 실제로 도구(웹 검색 등)로 해서 결과를 바로 말해 줘(사용자 말: "
+                                           f"'{text[:120]}'). 또 '하겠습니다', '확인 중입니다'라고만 하고 끝내지 마.",
                                            session_id)
+                if self.promised_only and not self.interrupt.is_set():
+                    log.warning("still only promising after %d nudges", tries)
+                    self.say("죄송해요, 말로만 하고 실제로 찾지 못하고 있어요. 상위 모델에게 맡겨서 제대로 해 볼까요?")
+                    timeout = CONFIG["question_followup_sec"]
                 self.promised_only = False
                 self.measure_echo_path()                 # refine TV -> phone delay/level from this answer
                 if self.end_after_turn:                  # a game took the GPU: nothing can answer until it ends
@@ -1968,6 +2250,8 @@ class HermesVoice:
             self.hold.clear()
             self.duck = 1.0
             self.barge_ok = False
+            if self.jobs:                                # leaving: nothing keeps running or stays on screen
+                self.cancel_jobs("conversation ended")
             self.play(BEEP_END)
             self.set_state(IDLE)
             self.drain_input()
@@ -2030,6 +2314,14 @@ class HermesVoice:
         cmd = speaker_command(text)
         if cmd is None:
             return False
+        if cmd == "status":
+            if not self.speaker.enrolled:
+                self.say("아직 목소리가 등록돼 있지 않아요. 내 목소리 등록해 줘 라고 말하면 등록할게요.")
+            else:
+                self.say(f"네, 목소리가 등록돼 있어요. 등록한 문장은 {len(self.speaker.user)}개고, 목소리 구별은 "
+                         + ("켜져 있어서 TV나 다른 목소리는 걸러 들어요." if CONFIG["speaker_id_enabled"]
+                            else "꺼져 있어서 모든 소리를 들어요. 켜 달라고 하면 다시 걸러 들을게요."))
+            return True
         if cmd == "reset":
             self.speaker.reset()
             self.say("등록된 목소리를 지웠어요. 이제 다시 모든 목소리를 들어요.")
@@ -2422,8 +2714,38 @@ class HermesVoice:
                 self.ui_q.put(("edit_line", "나", tidy))
             return rest.lstrip("\n")
 
+        job = self.start_job(text, session_id)
+
+        def events():
+            """The job's stream, plus the moment to hand it to the background (no answer yet after
+            background_after_sec, or the user started a new request)."""
+            while True:
+                try:
+                    item = job.q.get(timeout=0.2)
+                except queue.Empty:
+                    if self.interrupt.is_set() and not job.finished:
+                        raise Cancelled
+                    # one background job at most: the local model answers one request at a time, and three at once
+                    # (04:30: a real '날씨 알려줘' plus two TV lines) all stalled until they were dropped
+                    room = not any(j.background and not j.finished for j in self.jobs if j is not job)
+                    if room and not job.finished and not voice["answering"] and not voice.get("paused") and \
+                            (self.detach_request or time.time() - t0 > CONFIG["background_after_sec"]):
+                        raise Detached
+                    if self.detach_request and not room:   # no room for another: the new request replaces this
+                        self.detach_request = False
+                        log.info("new request while working, and a background job is already running: replacing")
+                        self.barge_in()
+                    continue
+                if item is None:
+                    if job.cancelled:
+                        raise Cancelled
+                    if job.error is not None:
+                        raise job.error
+                    return
+                yield item
+
         try:
-            for kind, payload in self.stream_reply(text, session_id):
+            for kind, payload in events():
                 voice["progress"] = time.time()
                 voice["in_tool"] = kind == "tool"
                 if kind == "text":
@@ -2476,7 +2798,30 @@ class HermesVoice:
                     log.info("tidy line from Hermes: %s", tidy)
                     self.ui_q.put(("edit_line", "나", tidy))
             pending = re.sub(r"\n\s*정리?\s*$", "", pending)    # a cut-off start of the closing line: never spoken
+        except Detached:
+            # keep the request running and go back to listening; the panel shows it, the answer comes later
+            new_request = self.detach_request
+            self.detach_request = False
+            job.background = True
+            if self.http_resp is job.resp:
+                self.http_resp = None                       # a barge-in must not cut the background job
+            self.detached = True
+            log.info("turn moved to the background after %.0fs (%s): %s", time.time() - t0,
+                     "new request" if new_request else "no answer yet", text[:80])
+            while True:                                     # drop queued fillers; say the notice instead
+                try:
+                    sentences.get_nowait()
+                except queue.Empty:
+                    break
+            if not new_request:
+                sentences.put(CONFIG["background_notice"])
+            if job.finished and not job.cancelled:          # it ended in that very moment: announce it
+                if job not in self.jobs:
+                    self.jobs.append(job)
+                self.job_q.put(JobEvent("done", job))
+            answer, pending = [], ""
         except Cancelled:
+            job.cancelled = True
             log.info("turn interrupted by user")
         except Exception as exc:
             if self.interrupt.is_set():                # the user cut in: not a failure, nothing to explain
@@ -2509,9 +2854,12 @@ class HermesVoice:
                     sentences.put(offer)
                     answer, pending = [offer], ""
             # no tidy-line bits; a lone '정' (no newline before it) stays, so the degenerate-reply retry sees it
-            answer = [re.sub(r"\n\s*정리?\s*$", "", "".join(answer).split(TIDY_MARK)[0])]
+            answer = [re.sub(r"\n\s*정리?\s*$", "", cut_tool_markup("".join(answer)).split(TIDY_MARK)[0])]
             reply = norm("".join(answer))
-            if not self.interrupt.is_set() and not error_reply and 0 < len(reply) <= 2:
+            # also '700' / '죄송합니다. 700' (17:51): an apology or 'yes' around a fragment is still a fragment
+            core = norm(re.sub(r"(죄송합니다|죄송해요|네|알겠습니다|알겠어요)[.,!]?", "", "".join(answer)))
+            if not self.interrupt.is_set() and not error_reply and 0 < len(reply) and \
+                    (len(reply) <= 2 or len(core) <= 4):
                 # '메', '네' and stop: the model is copying cut-off one-word replies left in this conversation's
                 # history (from interruptions). Don't say it; the session loop retries in a fresh conversation.
                 log.warning("degenerate reply %r to %r", "".join(answer), text[:60])
@@ -2530,7 +2878,7 @@ class HermesVoice:
             full = "".join(answer).strip()
             # '크롬을 켜드릴게요.' and the turn ends without any tool: an announcement, not an action
             self.promised_only = bool(not self.interrupt.is_set() and not error_reply and voice["tool_calls"] == 0
-                                      and is_promise(full) and is_action_request(text))
+                                      and ((is_promise(full) and is_action_request(text)) or ends_with_promise(full)))
             if full and not self.degenerate:              # a broken '정' is retried, not shown
                 shown = drop_plan_talk(speakable(full))
                 if shown:
@@ -2560,6 +2908,18 @@ class HermesVoice:
         """Open/close an app directly (no Hermes round trip). False = not handled here: send it to Hermes
         (e.g. the app was not found and Hermes should pick the similar-sounding one)."""
         mode, name = quick
+        if mode == "playpause":                          # the browser's video: the media key, no helper needed
+            press_media_play_pause()
+            log.info("quick play/pause (media key)")
+            self.say("재생 버튼을 눌렀어요.")
+            return True
+        if mode in ("latest", "shorts", "channel") and (_DEICTIC.match(name) or _NOT_A_NAME.search(name)):
+            # '여기서 최신 동영상 틀어줘' / '치카월드 동영상이 없어 최근 동영상 틀어보라고' (19:06-19:07): the channel
+            # just opened, not a channel called '여기서' (and not 로맨툰's video for '…동영상이 없어')
+            if not self.last_channel:
+                return False
+            log.info("quick %s: '%s' means the last channel '%s'", mode, name, self.last_channel)
+            name = self.last_channel
         self.set_state(THINKING)
         t = time.time()
         try:
@@ -2572,6 +2932,8 @@ class HermesVoice:
             self.turn_note = (self.turn_note + " " + f"[음성 앱 메모: 앱이 먼저 pc_helper -Mode {mode} -Name \"{name}\"을 "
                               f"실행했는데 이렇게 나왔다: {out[:300]}]").strip()
             return False
+        if mode in ("latest", "shorts", "channel"):
+            self.last_channel = name
         if mode == "games":
             reply = speak_game_list(out)
         else:
@@ -2583,7 +2945,7 @@ class HermesVoice:
                           f"처리했다: {out[:200]}]").strip()
         return True
 
-    def stream_reply(self, text: str, session_id: str):
+    def stream_reply(self, text: str, session_id: str, job: Job | None = None):
         note, self.turn_note = self.turn_note, ""
         days = "월화수목금토일"
         now = time.localtime()
@@ -2603,11 +2965,20 @@ class HermesVoice:
             "Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
             "X-Hermes-Session-Id": session_id})
         resp = urllib.request.urlopen(req, timeout=600)
-        self.http_resp = resp
+        if job is not None:
+            job.resp = resp
+        if job is None or not job.background:
+            self.http_resp = resp                        # barge-in closes the FOREGROUND request only
+
+        def cancelled() -> bool:
+            if job is not None and job.cancelled:
+                return True
+            return (job is None or not job.background) and self.interrupt.is_set()
+
         event = None
         try:
             for raw in resp:
-                if self.interrupt.is_set():
+                if cancelled():
                     raise Cancelled
                 line = raw.decode("utf-8", "replace").rstrip("\r\n")
                 if not line:
@@ -2633,33 +3004,213 @@ class HermesVoice:
         except Exception as exc:
             # closing the response from another thread (barge-in) surfaces as OSError, ValueError or even
             # AttributeError ('NoneType' has no 'peek') inside http.client: all of them mean "we cancelled"
-            if self.interrupt.is_set():
+            if cancelled():
                 raise Cancelled from exc
             raise
         finally:
-            self.http_resp = None
+            if self.http_resp is resp:
+                self.http_resp = None
             try:
                 resp.close()
             except Exception:
                 pass
 
+    # ── jobs: a Hermes request streamed by its own thread (foreground or background) ──
+    def start_job(self, text: str, session_id: str) -> Job:
+        job = Job(text, session_id)
+        self.jobs.append(job)
+        threading.Thread(target=self.job_reader, args=(job,), daemon=True, name=f"job-{job.id}").start()
+        return job
+
+    def job_reader(self, job: Job) -> None:
+        """Reads the stream into job.q (foreground) or straight into job.text (background)."""
+        try:
+            for kind, payload in self.stream_reply(job.request, job.session_id, job):
+                if kind == "text":
+                    job.text += payload
+                    job.touch("✍️ 답 쓰는 중")
+                elif kind == "tool":
+                    job.tool_calls += 1
+                    job.touch(job.tool_status(payload))
+                elif kind == "approval":
+                    job.touch("⏸ 승인 대기 — 대답해 주세요")
+                    if job.background:                   # nobody is consuming job.q: ask in the session loop
+                        self.job_q.put(JobEvent("approval", job, payload))
+                        continue
+                if not job.background:
+                    job.q.put((kind, payload))
+        except Cancelled:
+            job.cancelled = True
+        except Exception as exc:
+            if not job.cancelled:
+                job.error = exc
+                log.exception("Hermes request failed (job %s)", job.id)
+        finally:
+            job.finished = True
+            job.touch("✅ 답 준비됨" if job.text and not job.error and not job.cancelled else None)
+            job.q.put(None)                              # end of stream for the foreground consumer
+            if job.background and not job.cancelled:
+                self.job_q.put(JobEvent("done", job))
+                if self.state == IDLE:                   # the conversation already ended: call back to tell
+                    log.info("background job %s finished while idle: starting a conversation to report", job.id)
+                    self.start_session()
+            elif job.cancelled or not job.background:
+                self.drop_job(job)
+
+    def handle_job_event(self, ev: JobEvent) -> None:
+        """A background request needs an approval, or finished: say so naturally and give the answer."""
+        job = ev.job
+        if ev.kind == "gave_up":
+            self.say(f"아까 '{short_request(job.label)}' 작업은 너무 오래 진행이 없어서 그만뒀어요. 필요하면 다시 말해 주세요.")
+            return
+        if ev.kind == "approval":
+            self.say(f"아까 '{short_request(job.label)}' 작업에서 확인이 필요해요.")
+            self.turn_ctx = {"request": job.request, "said": [s for s in re.split(r"(?<=[.?!])\s+", job.text) if s]}
+            self.handle_approval(ev.payload, queue.Queue(), queue.Queue())
+            self.turn_ctx = None
+            return
+        self.drop_job(job)
+        if job.announced:
+            return
+        job.announced = True
+        raw = job.text.split(TIDY_MARK)[0]
+        raw = re.sub(r"\n\s*정리?\s*$", "", cut_tool_markup(raw))
+        # a first-line tidy (older habit) is not part of the answer either
+        raw = re.sub(rf"^\s*{TIDY_MARK}[^\n]*\n", "", raw)
+        answer = drop_plan_talk(raw.strip())
+        what = short_request(job.label)
+        if job.error is not None:
+            log.warning("background job %s failed: %s", job.id, job.error)
+            self.say(f"아까 '{what}' 작업은 오류로 끝났어요. {explain_error(job.error)}")
+            return
+        core = norm(re.sub(r"(죄송합니다|죄송해요|네|알겠습니다|알겠어요)[.,!]?", "", answer))
+        if len(core) <= 4:
+            log.warning("background job %s: no real answer (%r)", job.id, answer[:60])
+            self.say(f"아까 '{what}' 작업은 제대로 된 답을 받지 못했어요. 다시 물어봐 주시면 새로 해 볼게요.")
+            return
+        if job.tool_calls == 0 and ends_with_promise(answer) and not job.nudged:
+            # it only announced the work: run it once more in the background, quietly
+            log.warning("background job %s only promised: re-asking", job.id)
+            again = self.start_job(f"방금 '{answer[-160:]}'라고만 하고 도구를 하나도 쓰지 않았어. 원래 요청 "
+                                   f"'{job.request[:150]}'을 지금 실제로 도구로 해서 결과를 말해 줘.", job.session_id)
+            again.background, again.nudged, again.label = True, True, job.label
+            return
+        log.info("background job %s done after %.0fs: %s", job.id, time.time() - job.t0, answer[:120])
+        self.say(f"아까 물어보신 '{what}'에 대한 답이 나왔어요.")
+        self.show("Hermes", answer)
+        self.recent.append((job.label, answer[:200]))
+        spoken = 0
+        for s in pop_sentences(answer, final=True)[0]:
+            if _PLAN_TALK.search(s):
+                continue
+            if spoken >= CONFIG["max_spoken_sentences"]:
+                self.more.append(s)
+                continue
+            self.say(s)
+            spoken += 1
+            if self.interrupt.is_set() or not self.text_q.empty():
+                break                                    # the user started talking: let them
+        if self.more:
+            self.say(CONFIG["more_prompt"])
+
+    def cancel_jobs(self, why: str) -> None:
+        """Stop every background request and clear the top panel (an explicit end, '안 불렀어', '작업 취소해')."""
+        for j in list(self.jobs):
+            if not j.finished:
+                j.cancelled = True
+                try:
+                    if j.resp is not None:
+                        j.resp.close()
+                except Exception:
+                    pass
+            self.drop_job(j)
+        while not self.job_q.empty():
+            try:
+                self.job_q.get_nowait()
+            except queue.Empty:
+                break
+        log.info("jobs cancelled (%s)", why)
+
+    def reap_jobs(self) -> None:
+        """Give up on a background request that has shown no sign of life for background_idle_sec, or has run
+        background_give_up_sec in all (20:21: a TV line became a job that never ended and kept the panel up)."""
+        now = time.time()
+        for j in self.running_background():
+            idle, age = now - j.last, now - j.t0
+            if idle > CONFIG["background_idle_sec"] or age > CONFIG["background_give_up_sec"]:
+                log.warning("background job %s dropped (idle %.0fs, age %.0fs): %s", j.id, idle, age, j.label[:60])
+                j.cancelled = True
+                try:
+                    if j.resp is not None:
+                        j.resp.close()
+                except Exception:
+                    pass
+                self.drop_job(j)
+                self.job_q.put(JobEvent("gave_up", j))
+
+    def drop_job(self, job: Job) -> None:
+        try:
+            self.jobs.remove(job)
+        except ValueError:
+            pass
+        if not any(j.background and not j.finished for j in self.jobs):
+            self.side_session = None                     # the main conversation is free again
+
+    def running_background(self) -> list[Job]:
+        return [j for j in self.jobs if j.background and not j.finished]
+
+    def session_for_request(self, session_id: str) -> str:
+        """The main conversation is busy with a background job: talk in a side conversation meanwhile
+        (two requests in one Hermes conversation at once would tangle it)."""
+        if not any(j.session_id == session_id and not j.finished for j in self.jobs):
+            return session_id
+        if not self.side_session:
+            self.side_session = f"voice-side-{uuid.uuid4().hex[:12]}"
+            busy = "; ".join(f"'{j.request[:80]}'" for j in self.running_background())
+            recent = " / ".join(f"사용자: '{q[:100]}' → 너: '{a[:120]}'" for q, a in self.recent)
+            self.turn_note = (self.turn_note + " " + (
+                f"[음성 앱 메모: 지금 다른 작업({busy})을 백그라운드에서 하는 중이라 이 대화는 따로 받는다. "
+                + (f"최근 대화: {recent}. " if recent else "") + "그 작업 결과는 앱이 따로 알려 준다.]")).strip()
+            log.info("side conversation %s while the main one is busy", self.side_session)
+        return self.side_session
+
     def handle_approval(self, event: dict, sentences: queue.Queue, pcm_q: queue.Queue) -> None:
-        """Hermes paused on a dangerous command: ask out loud, answer with yes/no."""
+        """Hermes paused on a dangerous command: say WHY it wants it (in Korean), then take yes/no/why.
+        18:01-18:04: it read 'script execution via -e/-c flag' and asked; the user's '어 실행해, 그래 실행' was
+        inside a 30-s TV stretch and dropped, so every request was denied by timeout."""
         run_id = event.get("run_id") or event.get("id")
-        what = event.get("description") or event.get("command") or "작업"
-        log.info("approval requested: %s", what)
+        desc = str(event.get("description") or "")
+        command = str(event.get("command") or "")
+        log.info("approval requested: %s | %s", desc, command[:200])
         while not (sentences.empty() and pcm_q.empty()):    # let pending speech finish
             time.sleep(0.1)
         time.sleep(0.3)
-        self.say(f"승인이 필요한 작업이에요. {str(what)[:120]}. 실행할까요?")
+        said = (self.turn_ctx or {}).get("said") or []
+        reason = next((s for s in reversed(said) if not _PLAN_TALK.search(s) and len(s) > 8), "")
+        kind = approval_kind_ko(desc, command)
+        if command:
+            self.show("Hermes", f"[승인 요청] {command[:300]}")
+        explain = (f"{reason} " if reason else "") + f"그러려고 {kind} 해요. 컴퓨터에서 직접 실행되는 명령이라 승인이 " \
+                                                    f"필요해요. 명령 내용은 화면에 띄워 뒀어요. 실행할까요?"
         prev, self.barge_ok = self.barge_ok, False       # the reply to our question is an answer, not a barge-in
+        self.awaiting_approval = True
+        choice = "deny"
         try:
-            answer = self.hear(CONFIG["question_followup_sec"]) or ""
+            for attempt in range(2):
+                self.say(explain if attempt == 0 else f"{kind} 하려는 거예요. {reason} 실행할까요? 응 또는 아니로 "
+                                                       f"대답해 주세요.")
+                answer = self.hear(CONFIG["approval_wait_sec"]) or ""
+                intent = approval_intent(answer)
+                log.info("approval answer %r -> %s", answer, intent)
+                if intent == "why" and attempt == 0:
+                    continue                             # explain once more, then ask again
+                choice = "once" if intent == "yes" else "deny"
+                break
         finally:
             self.barge_ok = prev
-        choice = "once" if is_yes(answer) else "deny"
+            self.awaiting_approval = False
         if choice == "deny":
-            self.say("확실한 승인이 아니라서 실행하지 않을게요.")
+            self.say("승인하지 않으셔서 실행하지 않을게요.")
         body = {"choice": choice}
         if event.get("request_id"):
             body["request_id"] = event["request_id"]
@@ -2673,6 +3224,47 @@ class HermesVoice:
         except Exception:
             log.exception("approval post failed")
         self.set_state(THINKING)
+
+
+_APPROVAL_KIND_KO = [
+    (r"-e/-c|script execution", "짧은 프로그램 코드를 바로 실행하려고"),
+    (r"delete|remove|rm\b|del\b", "파일을 지우는 명령을 실행하려고"),
+    (r"registry|reg\b", "레지스트리를 바꾸는 명령을 실행하려고"),
+    (r"install|pip|npm|winget|choco", "프로그램을 설치하는 명령을 실행하려고"),
+    (r"shutdown|restart|reboot|stop-computer", "컴퓨터를 끄거나 다시 켜는 명령을 실행하려고"),
+    (r"kill|taskkill|stop-process", "실행 중인 프로그램을 강제로 끄려고"),
+    (r"curl|wget|invoke-webrequest|download", "인터넷에서 무언가를 내려받으려고"),
+]
+
+
+def approval_kind_ko(desc: str, command: str) -> str:
+    text = f"{desc} {command}".lower()
+    for pattern, ko in _APPROVAL_KIND_KO:
+        if re.search(pattern, text):
+            return ko
+    return "주의가 필요한 명령을 실행하려고"
+
+
+_APPROVE_NO = re.compile(r"(아니|아뇨|싫|하지\s?마|말고|안\s?돼|안\s?되|취소|거부|거절|그만|멈춰|중지|노노|\bno\b|nope)", re.I)
+_APPROVE_WHY = re.compile(r"(뭐\s?(한다고|하는|하려|할|야|냐|데)|왜|무슨|어떤|뭔데|먼저\s?(얘기|말|설명)|설명|이유)")
+_APPROVE_YES = re.compile(r"(승인|실행\s?해|실행해|실행\s?시켜|실행|해\s?줘|해\s?봐|진행|허락|응|어\s?해|네|예|그래|좋아|오케이|ok|"
+                          r"okay|yes|돼|괜찮아|알았어|그렇게\s?해)", re.I)
+
+
+_APPROVE_YES_CLEAR = re.compile(r"(승인|실행\s?해|실행해|실행\s?시켜|해\s?줘|진행\s?해|허락|그래\s?해|그렇게\s?해|오케이|ok)", re.I)
+
+
+def approval_intent(text: str, clear_only: bool = False) -> str:
+    """'yes' | 'no' | 'why' | '' for an answer to '실행할까요?'. Negation wins, then a question, then a yes.
+    clear_only: the phrase failed the voice check (maybe the TV), so a bare '네'/'예'/'응' does not approve."""
+    t = clean_utterance(fix_asr(text or "")) if text else ""
+    if not norm(t):
+        return ""
+    if _APPROVE_NO.search(t):
+        return "no"
+    if _APPROVE_WHY.search(t):
+        return "why"
+    return "yes" if (_APPROVE_YES_CLEAR if clear_only else _APPROVE_YES).search(t) else ""
 
 
 def apply_volume(pcm: np.ndarray, volume: float) -> np.ndarray:
@@ -2776,6 +3368,8 @@ def voice_command(text: str, awaiting_choice: bool = False) -> tuple[str, str | 
     t = text.replace(" ", "")
     if _VOLUME_HINT.search(t):
         return None                                           # "목소리 크게" is a volume command
+    if re.search(r"(인식|등록|구별|알아듣|알아들)", t):
+        return None                                           # about recognising the USER's voice, not ours
     name = next((n for n in VOICES if n in t), None)
     if name and (awaiting_choice or _VOICE_WORD.search(t) or
                  re.search(r"(바꿔|변경|으로|로해|로할|골라|선택|할래|로가|로부탁)", t)):
@@ -2828,10 +3422,15 @@ def memory_command(text: str) -> tuple[str, int | None] | None:
 def speaker_command(text: str) -> str | None:
     """'내 목소리 등록해줘' -> enroll | '목소리 등록 지워줘' -> reset | '목소리 구별 꺼줘/켜줘' -> off/on."""
     t = text.replace(" ", "")
-    if not re.search(r"(내목소리|제목소리|목소리등록|목소리구별|목소리인식|화자)", t):
+    if not re.search(r"(내목소리|제목소리|목소리등록|목소리구별|목소리인식|화자|내음성|제음성|음성인식|음성등록|"
+                     r"목소리를?알아|음성을?알아)", t):
         return None
     if re.search(r"(지워|삭제|초기화|없애|리셋)", t):
         return "reset"
+    # '내 음성 인식 안 되어 있냐?' / '내 목소리 등록돼 있어?' (04:34: answered with the voice tour, '저는 서연이에요')
+    if re.search(r"(되어\s?있|돼\s?있|되있|됐어|됐냐|되나|되냐|있냐|있어\?|있나|맞아|하고\s?있|알아듣고|알아들어|"
+                 r"상태|어떻게\s?돼)", t) and not re.search(r"(해줘|해주|다시해|새로)", t):
+        return "status"
     if re.search(r"(구별|인식|화자)", t) and re.search(r"(꺼|끄|중지|그만|해제)", t):
         return "off"
     if re.search(r"(구별|인식|화자)", t) and re.search(r"(켜|다시)", t):
@@ -2957,6 +3556,29 @@ def is_promise(answer: str) -> bool:
     return bool(answer) and len(answer) <= 80 and bool(_PROMISE.search(answer))
 
 
+# 17:15-17:16: '지금 바로 견적 짜드리겠습니다… 최신 가격을 확인하겠습니다' / '네, 지금 바로 견적 짜고 있습니다' and the turn
+# ended with no tool at all - three times, then the app went quiet. The LAST sentence is the tell, whatever was asked.
+_PROMISE_END = re.compile(r"(드리겠습니다|드릴게요|드릴께요|하겠습니다|할게요|보겠습니다|볼게요|봐야겠(네요|어요|습니다)|"
+                          r"(확인|검색|진행|작업|준비)\s?중(이에요|입니다|이에요)|(짜|찾|만들|정리하|알아보)고\s?있(습니다|어요)|"
+                          r"잠시만\s?기다려\s?주세요)[.!…]*\s*$")
+
+
+def ends_with_promise(answer: str) -> bool:
+    """The answer stops on an announcement ('…견적 짜드리겠습니다.') instead of a result or a question."""
+    a = (answer or "").strip()
+    if not a or a.endswith("?"):
+        return False
+    last = re.split(r"(?<=[.!?])\s+", a)[-1]
+    # '그 숫자만 알려주시면 판단해 드릴게요' waits for the USER (17:49: nudged twice by mistake and confused Hermes)
+    if re.search(r"(시면|으시면|주시면|하시면|면\s|다면|거든|알려\s?주|말씀해\s?주)", last):
+        return False
+    # '다음부터는 그런 응답은 안 하게 할게요' is an apology about the future, not work left undone (19:44: nudged,
+    # and Hermes made up a search to have something to show)
+    if re.search(r"(다음부터|앞으로|이제부터|다음엔|다음에는|조심|주의)", last) or re.search(r"(죄송|미안)", a[:40]):
+        return False
+    return bool(_PROMISE_END.search(last))
+
+
 def is_action_request(text: str) -> bool:
     return bool(_ACTION_REQ.search(text))
 
@@ -3047,12 +3669,29 @@ _SIZE_ASK = re.compile(r"^(?P<name>[가-힣A-Za-z0-9 ]{2,24}?)\s*(?:의\s*)?(?:�
                        r"(?:얼마|몇|어느\s?정도|어떻게|알려)")
 
 
+_DEICTIC = re.compile(r"^(여기|여기서|여기에서|거기|거기서|이|그|저|이\s?채널|그\s?채널|이\s?채널에서|그\s?채널에서|"
+                      r"이거|그거|현재|지금|방금|이\s?유튜버|그\s?유튜버)$")
+_NOT_A_NAME = re.compile(r"(동영상|영상|없어|있어|안\s?돼|안\s?되|라고|해서|인데|는데|했는데|틀어|재생)")
+_PLAYPAUSE = re.compile(r"(재생\s?(을|이)?\s?(눌러|좀\s?눌러|해\s?줘|시켜|안\s?(돼|되))|일시\s?정지|영상\s?(멈춰|정지|다시\s?틀어)|"
+                        r"(일시\s?정지|재생)\s?(풀어|해제))")
+
+
+def press_media_play_pause() -> None:
+    """The keyboard's play/pause media key: the browser playing the video toggles it (19:08 '재생을 눌러줘야지':
+    Hermes said it could not press play)."""
+    user32 = ctypes.windll.user32
+    user32.keybd_event(0xB3, 0, 0, 0)                     # VK_MEDIA_PLAY_PAUSE down
+    user32.keybd_event(0xB3, 0, 2, 0)                     # up
+
+
 def quick_pc_command(text: str) -> tuple[str, str] | None:
     """'유튜브 틀어줘' / '메모장 열어 줘' / '크롬 꺼 줘' -> ('open'|'close', name): the app runs pc_helper itself.
     Hermes took 5-60 s just to decide to call this one command (re-reading its 30k-token conversation).
     '위폴 채널 열어줘' -> ('channel', '위폴'), '위폴 최신 동영상 틀어줘' -> ('latest', '위폴') (04:13: Hermes took 86 s:
     a web search for the address, then a second pass over 5k tokens of results)."""
     t = (text or "").strip()
+    if _PLAYPAUSE.search(t) and len(norm(t)) <= 24:
+        return "playpause", ""
     # '여기 컴퓨터에 깔린 게임이 뭐가 있어' / '크림슨 데저트 용량이 얼마야': read from this PC every time (05:24 Hermes
     # answered from its earlier reply instead, with the old misreading '크림데저트')
     if _GAMES_ASK.search(t):
@@ -3367,6 +4006,97 @@ def is_stop_request(text: str) -> bool:
     return not _ACTION_REQUEST.search(rest)
 
 
+_REPLY_START = re.compile(r"^(아니|아뇨|응|어|네|예|그래|좋아|싫어|됐어|계속|다음|더|다시|그만|잠깐|괜찮|오케이|ok|yes|no)",
+                          re.I)
+
+
+def is_reply_like(text: str) -> bool:
+    """A short answer or command: '계속', '계속 하라고', '응', '아니 그거 말고', '메모장 열어 줘'. Used to keep a short
+    phrase the speaker check was unsure about; TV lines rarely look like this."""
+    if not text:
+        return False
+    cleaned = clean_utterance(fix_asr(text))
+    n = norm(cleaned)
+    if not n or len(n) > 20:
+        return False
+    if re.search(r"(습니다|입니다|여러분|하겠습|드리겠)", cleaned) and not quick_pc_command(cleaned):
+        return False                                    # a newsreader's '네 알겠습니다, 다음 소식입니다'
+    return bool(is_more_command(cleaned) or followup_kind(cleaned) or is_yes(cleaned) or is_end_command(cleaned)
+                or is_stop_request(cleaned) or _REPLY_START.match(n) or quick_pc_command(cleaned))
+
+
+_TO_US = re.compile(r"(너|니가|네가|너가|헤르메스|티비|tv|텔레비|말고|아니라|틀렸|잘못|그게\s?아니|다시\s?(해|말|찾)|"
+                    r"끊지|멈춰|그만|잠깐|계속|더\s?자세히)", re.I)
+_POLITE_CLAUSE_END = re.compile(r"(요|습니다|니다|세요|죠)[.?!]*$")
+
+
+_CORRECTION_WORDS = re.compile(r"(아니|말고|아니라|아니고|틀렸|잘못|다시|그게\s?아니|그거\s?말고|취소|바꿔서|대신)")
+
+
+_NOT_CALLED = re.compile(r"(안\s?불렀|부르지\s?(도\s?)?않았|부르지도\s?않|부른\s?적\s?(이\s?)?없|안\s?부른|"
+                         r"(티비|tv|텔레비)\s?소리(야|라고|잖아|였|라니까|를\s?왜|에\s?(왜|반응))|"
+                         r"(티비|tv|텔레비)(에|소리에)\s?(또\s?|왜\s?)*반응|왜\s?(또\s?)?나(옴|와\b|왔|오냐|오는)|"
+                         r"(티비|tv|텔레비)\s?(소리|수리)(를|에|는|도)?\s?(왜\s?|자꾸\s?|또\s?)*(받아들|반응|대답|답하|듣))", re.I)
+
+
+def is_not_called(text: str) -> bool:
+    """'안 불렀다고', '부르지도 않았는데 왜 나와', '그건 티비 소리라고' (20:21-20:50: four of these went to Hermes as
+    requests and became endless background jobs). The app answers them itself and goes quiet."""
+    return bool(_NOT_CALLED.search(clean_utterance(fix_asr(text or ""))))
+
+
+def is_tv_like(text: str) -> bool:
+    """Polite-only lines not said to us ('…장군에게 꿈을 꾸셨습니다', '…그렇다고요'): TV dialogue, not a request."""
+    cleaned = clean_utterance(fix_asr(text or ""))
+    clauses = [c for c in re.split(r"(?<=[.?!])\s+", cleaned) if norm(c)]
+    return bool(clauses) and all(_POLITE_CLAUSE_END.search(c) for c in clauses) and \
+        not _ACTION_REQ.search(cleaned) and not re.search(r"(너|니가|네가|헤르메스)", cleaned) and \
+        not re.search(r"(주세요|줄래요|주실래요|주시겠어요|추천|알려|찾아|보여|열어|틀어|꺼|닫아|켜|얼마|어때|뭐예요|뭔가요)",
+                      cleaned)                          # a polite REQUEST to us ('추천 좀 해 주세요') still counts
+
+
+_QUESTION = re.compile(r"(\?|？|뭐|뭘|무엇|어디|언제|왜|어떻게|어때|얼마|누구|몇|무슨|어느|있어|없어|있나|없나|있니|"
+                       r"할까|볼까|될까|되나|돼\b|맞아|아니\?|알아\?|알고\s?있|아니$|냐|니$|나요|까요)")
+_STATEMENT_TO_US = re.compile(r"(좋아|싫어|고마워|됐어|알겠어|그래|잘했어|별로|최고|대박|맞아|아니야|틀렸|이상해|안\s?돼|"
+                              r"계속|다음|그만|잠깐|기억해|잊어|저장해|해\s?봐|하자|보자|가자)")
+
+
+def looks_like_request(text: str) -> bool:
+    """Worth sending to Hermes: a question, a command, words to us, or a short reaction to its answer.
+    A dangling statement ('내 내가 봉쇄했는데', 04:30) or TV narration is not."""
+    cleaned = clean_utterance(fix_asr(text or ""))
+    if not norm(cleaned):
+        return False
+    return bool(is_directed_at_us(cleaned) or _QUESTION.search(cleaned) or _STATEMENT_TO_US.search(cleaned)
+                or _ACTION_REQ.search(cleaned) or quick_pc_command(cleaned))
+
+
+def is_correction(text: str) -> bool:
+    """A correction of the request in progress ('아니 광안리 쪽으로', '그거 말고 나스닥 기준으로'): it replaces the
+    running request, unlike a new, unrelated one which may run alongside it."""
+    return bool(_CORRECTION_WORDS.search(clean_utterance(fix_asr(text or ""))))
+
+
+def is_directed_at_us(text: str) -> bool:
+    """Said to the assistant: a command, a correction, a stop, or words addressing it. TV dialogue in a voice like
+    the user's ('가축이라서 그렇다고요', '그냥 궁금해서 뭔가 다른가 해서…') is none of these."""
+    cleaned = clean_utterance(fix_asr(text or ""))
+    if not norm(cleaned):
+        return False
+    if is_stop_request(cleaned) or quick_pc_command(cleaned) or is_more_command(cleaned) or followup_kind(cleaned):
+        return True
+    if _TO_US.search(cleaned):
+        return True
+    clauses = [c for c in re.split(r"(?<=[.?!])\s+", cleaned) if norm(c)]
+    if clauses and all(_POLITE_CLAUSE_END.search(c) for c in clauses):
+        return False                                  # the user talks to us in banmal; polite lines are the TV's
+    # a banmal question about what we just said: '거기 주차 돼?', '그럼 얼마야?', '그거 맞아?'
+    if re.search(r"(돼|있어|없어|어때|뭐야|얼마야|얼마|맞아|해|나|냐|니|지|래)\s*[?？]\s*$", cleaned) and \
+            not _POLITE_CLAUSE_END.search(clauses[-1] if clauses else cleaned):
+        return True
+    return bool(_ACTION_REQ.search(cleaned))
+
+
 def barge_intent(text: str) -> str:
     """'ignore' (nothing usable) | 'continue' (a backchannel: '응', '오 좋다') | 'stop' ('잠깐', '그만')
     | 'interrupt' (a correction, question or new request: stop and answer it)."""
@@ -3622,18 +4352,47 @@ class Bubble:
             head = tk.Label(win, text=title, font=("Malgun Gothic", 11, "bold"), fg="white", bg=self.BG[key],
                             anchor="w")
             head.pack(fill="x", padx=12, pady=(8, 2))
-            body = tk.Label(win, font=("Malgun Gothic", 10), fg="#d6d9e0", bg=self.BG[key], justify="left",
-                            anchor="w", wraplength=self.W - 30)
-            body.pack(fill="x", padx=12, pady=(0, 8))
-            for w in (win, head, body):
+            # A scrolling text box, not a label: the label kept 3 lines of 300 chars and long answers were cut off.
+            # The whole conversation stays (last 50 entries), newest at the bottom, mouse wheel scrolls back.
+            frame = tk.Frame(win, bg=self.BG[key])
+            frame.pack(fill="both", expand=True, padx=(12, 4), pady=(0, 8))
+            body = tk.Text(frame, font=("Malgun Gothic", 10), fg="#d6d9e0", bg=self.BG[key], wrap="word",
+                           height=1, width=1, borderwidth=0, highlightthickness=0, padx=0, pady=0, cursor="arrow",
+                           insertwidth=0, selectbackground="#3a4250", spacing1=1, spacing3=4)
+            # a thin bar in the bubble's own colours (the native Windows scrollbar was a bright grey block)
+            bar = ttk.Scrollbar(frame, orient="vertical", command=body.yview, style=self.bar_style(key))
+            body.configure(yscrollcommand=lambda lo, hi, b=bar: self.on_scroll(b, lo, hi))
+            body.pack(side="left", fill="both", expand=True)
+            body.tag_configure("old", foreground="#9aa0aa")
+            body.configure(state="disabled")
+            for w in (win, head):
                 w.bind("<ButtonPress-1>", self.drag_start)
                 w.bind("<B1-Motion>", self.drag_move)
                 w.bind("<ButtonRelease-1>", self.drag_end)
-            self.panes[key] = {"win": win, "head": head, "body": body, "lines": []}
+            self.panes[key] = {"win": win, "head": head, "body": body, "bar": bar, "entries": [],
+                               "max_lines": 5 if key == "user" else 12}
+        # top pane: Hermes requests in flight - what each is doing right now, so '진행 중이에요' can be checked
+        jwin = tk.Toplevel(self.root)
+        jwin.overrideredirect(True)
+        jwin.attributes("-topmost", True, "-alpha", 0.97)
+        jwin.configure(bg=self.JOB_BG)
+        jhead = tk.Label(jwin, text="⏳ 진행 중인 작업", font=("Malgun Gothic", 10, "bold"), fg="#e8e2ff",
+                         bg=self.JOB_BG, anchor="w")
+        jhead.pack(fill="x", padx=12, pady=(7, 1))
+        jbody = tk.Label(jwin, text="", font=("Malgun Gothic", 9), fg="#cfc9e6", bg=self.JOB_BG, justify="left",
+                         anchor="w", wraplength=self.W - 28)
+        jbody.pack(fill="x", padx=12, pady=(0, 7))
+        for w in (jwin, jhead, jbody):
+            w.bind("<ButtonPress-1>", self.drag_start)
+            w.bind("<B1-Motion>", self.drag_move)
+            w.bind("<ButtonRelease-1>", self.drag_end)
+        jwin.withdraw()
+        self.job = {"win": jwin, "head": jhead, "body": jbody, "visible": False}
         self.drag: tuple[int, int] | None = None
         self.drag_xy: tuple[int, int] | None = None
         self.hide_at = 0.0
         self.enabled = True
+        self.shown = False
         self.icon = None
         self.cfg_mtime = config_mtime()
         self.ticks = 0
@@ -3641,13 +4400,63 @@ class Bubble:
         self.show(False)
         self.root.after(100, self.poll)
 
+    JOB_BG = "#25222f"
+
     def show(self, on: bool) -> None:
+        self.shown = on
         for p in self.panes.values():
             (p["win"].deiconify if on else p["win"].withdraw)()
+        if on and self.job["visible"]:
+            self.job["win"].deiconify()
+        elif not on:
+            self.job["win"].withdraw()
 
-    def origin(self, hu: int, ha: int) -> tuple[int, int]:
+    def update_jobs(self) -> None:
+        """The top pane: each request in flight with elapsed time, what it is doing, tools used, how long since
+        the last sign of life, and the tail of the answer being written ('아직 답을 쓰기 시작하지 않았어요' if none)."""
+        now = time.time()
+        if getattr(self.app, "state", None) == IDLE and getattr(self.app, "jobs", None):
+            # the conversation is over: nothing may linger in the panel (20:22: it stayed after '나갈게요')
+            jobs = []
+        else:
+            jobs = [j for j in list(self.app.jobs) if not j.announced and not j.cancelled][-3:]
+        if not jobs:
+            if self.job["visible"]:
+                self.job["visible"] = False
+                self.job["win"].withdraw()
+                self.place()
+            return
+        lines = []
+        for j in jobs:
+            age, idle = int(now - j.t0), int(now - j.last)
+            when = f"{age // 60}분 {age % 60}초" if age >= 60 else f"{age}초"
+            label = short_request(j.label)
+            label = label if len(label) <= 20 else label[:20].rstrip() + "…"
+            lines.append(f"{'✅' if j.finished else '⏳'} {label} · {when}"
+                         + (" · 백그라운드" if j.background and not j.finished else ""))
+            if j.finished:
+                lines.append("    답이 준비됐어요 — 말이 끝나면 바로 알려 드릴게요")
+                continue
+            lines.append(f"    {j.status} · 도구 {j.tool_calls}번 · 마지막 활동 {idle}초 전")
+            preview = re.sub(r"\s+", " ", cut_tool_markup(j.text).split(TIDY_MARK)[0]).strip()
+            preview = re.sub(rf"^{TIDY_MARK}.*?(?=\S)", "", preview)
+            lines.append(f"    ✍️ …{preview[-30:]}" if preview else "    (아직 답을 쓰기 시작하지 않았어요)")
+            if idle >= 45:
+                lines.append(f"    ⚠️ {idle}초째 아무 진행이 없어요")
+        self.job["head"].config(text=f"⏳ 진행 중인 작업 {len(jobs)}개" if len(jobs) > 1 else "⏳ 진행 중인 작업")
+        self.job["body"].config(text="\n".join(lines))
+        if not self.job["visible"]:
+            self.job["visible"] = True
+            if self.enabled:
+                self.show(True)
+                self.job["win"].deiconify()
+        self.hide_at = 0                                  # keep the bubbles up while work is in flight
+        if not self.drag:
+            self.place()
+
+    def origin(self, hu: int, ha: int, hj: int = 0) -> tuple[int, int]:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        total = hu + self.GAP + ha
+        total = (hj + self.GAP if hj else 0) + hu + self.GAP + ha
         if self.drag_xy:
             x, y = self.drag_xy
         elif CONFIG.get("bubble_corner") == "custom" and CONFIG.get("bubble_xy"):
@@ -3659,17 +4468,24 @@ class Bubble:
         return max(0, min(int(x), sw - self.W)), max(0, min(int(y), sh - total))   # never off-screen
 
     def place(self) -> None:
-        u, a = self.panes["user"]["win"], self.panes["app"]["win"]
+        u, a, j = self.panes["user"]["win"], self.panes["app"]["win"], self.job["win"]
         u.update_idletasks()
         a.update_idletasks()
         hu, ha = max(u.winfo_reqheight(), 40), max(a.winfo_reqheight(), 40)
-        x, y = self.origin(hu, ha)
+        hj = 0
+        if self.job["visible"]:
+            j.update_idletasks()
+            hj = max(j.winfo_reqheight(), 30)
+        x, y = self.origin(hu, ha, hj)                   # top-left of the whole stack
+        if hj:
+            j.geometry(f"{self.W}x{hj}+{x}+{y}")
+            y += hj + self.GAP
         u.geometry(f"{self.W}x{hu}+{x}+{y}")
         a.geometry(f"{self.W}x{ha}+{x}+{y + hu + self.GAP}")
 
     def drag_start(self, ev) -> None:
-        u = self.panes["user"]["win"]
-        self.drag = (ev.x_root - u.winfo_x(), ev.y_root - u.winfo_y())
+        top = self.job["win"] if self.job["visible"] else self.panes["user"]["win"]
+        self.drag = (ev.x_root - top.winfo_x(), ev.y_root - top.winfo_y())
 
     def drag_move(self, ev) -> None:
         if self.drag:
@@ -3687,17 +4503,70 @@ class Bubble:
         self.cfg_mtime = config_mtime()
         self.root.after(0, self.place)
 
+    THUMB = {"user": ("#3d5a4c", "#4f7563"), "app": ("#3b4150", "#4d5568")}   # (normal, hover)
+
+    def bar_style(self, key: str) -> str:
+        """A flat, arrow-less ttk scrollbar: trough = bubble background, thumb a shade lighter."""
+        st = ttk.Style(self.root)
+        if st.theme_use() != "clam":
+            st.theme_use("clam")                          # the only built-in theme that honours these colours
+        name = f"{key}.Bubble.Vertical.TScrollbar"
+        st.layout(name, [("Vertical.Scrollbar.trough",
+                          {"children": [("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})],
+                           "sticky": "ns"})])
+        normal, hover = self.THUMB[key]
+        st.configure(name, troughcolor=self.BG[key], background=normal, bordercolor=self.BG[key],
+                     lightcolor=normal, darkcolor=normal, relief="flat", borderwidth=0, width=6, gripcount=0)
+        st.map(name, background=[("active", hover), ("pressed", hover)],
+               lightcolor=[("active", hover)], darkcolor=[("active", hover)])
+        return name
+
+    @staticmethod
+    def on_scroll(bar, lo: str, hi: str) -> None:
+        """Show the scrollbar only when there is more than fits."""
+        bar.set(lo, hi)
+        if float(lo) <= 0.0 and float(hi) >= 1.0:
+            bar.pack_forget()
+        elif not bar.winfo_ismapped():
+            bar.pack(side="right", fill="y")
+
+    def render(self, key: str) -> None:
+        p = self.panes[key]
+        body = p["body"]
+        body.configure(state="normal")
+        body.delete("1.0", "end")
+        for i, entry in enumerate(p["entries"]):
+            body.insert("end", ("\n" if i else "") + entry, () if i == len(p["entries"]) - 1 else ("old",))
+        body.configure(state="disabled")
+        body.update_idletasks()
+        if body.winfo_width() < 50:                       # not laid out yet: every char would count as a line
+            self.root.after(80, lambda k=key: self.render(k))
+            return
+        try:                                              # grow with the text up to max_lines, then scroll
+            lines = body.count("1.0", "end", "displaylines")
+            lines = (lines[0] if isinstance(lines, tuple) else lines) or 1
+        except tk.TclError:
+            lines = len(p["entries"]) or 1
+        body.configure(height=max(1, min(lines, p["max_lines"])))
+        if not self.drag:
+            self.place()
+        # scroll to the newest line AFTER the new height and window size are laid out (see('end') right after
+        # changing the height left the view at the top)
+        body.yview_moveto(1.0)
+        self.root.after_idle(lambda b=body: b.yview_moveto(1.0))
+        self.root.after(60, lambda b=body: b.yview_moveto(1.0))
+
     def add_line(self, key: str, text: str) -> None:
         p = self.panes[key]
-        p["lines"] = (p["lines"] + [text[:300]])[-3:]
-        p["body"].config(text="\n".join(p["lines"]))
+        p["entries"] = (p["entries"] + [text])[-50:]
+        self.render(key)
 
     def replace_last_line(self, key: str, text: str) -> None:
         p = self.panes[key]
-        if not p["lines"]:
+        if not p["entries"]:
             return self.add_line(key, text)
-        p["lines"][-1] = text[:300]
-        p["body"].config(text="\n".join(p["lines"]))
+        p["entries"][-1] = text
+        self.render(key)
 
     def poll(self) -> None:
         try:
@@ -3725,7 +4594,12 @@ class Bubble:
                     self.place()
         except queue.Empty:
             pass
-        if self.hide_at and time.time() > self.hide_at:
+        if self.ticks % 5 == 0:                          # the job pane: twice a second (elapsed, last activity)
+            try:
+                self.update_jobs()
+            except Exception:
+                log.exception("job pane update failed")
+        if self.hide_at and time.time() > self.hide_at and not self.job["visible"]:
             self.show(False)
             self.hide_at = 0
         self.ticks += 1
