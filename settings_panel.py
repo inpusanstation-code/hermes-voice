@@ -19,6 +19,13 @@ MEMORY_OPTIONS = [("매번 새 대화", 0), ("30분", 30), ("1시간", 60), ("3�
 # the model that answers the VOICE conversation (Discord etc. keep Hermes' own model)
 VOICE_MODELS = [
     ("헤르메스 기본 (로컬 스트라타 큐웬)", None),
+    ("클로드 구독 · 하이쿠 5.5 (빠름, 어려우면 상위 모델로)",
+     {"provider": "claude-subscription-directsdk-experimental", "model": "claude-haiku-5-5[1m]", "spoken": "클로드 하이쿠 5.5",
+      "tag": "haiku"}),
+    ("클로드 구독 · 소네트 5.5", {"provider": "claude-subscription-directsdk-experimental", "model": "claude-sonnet-5-5[1m]",
+                               "spoken": "클로드 소네트 5.5", "tag": "sonnet"}),
+    ("클로드 구독 · 오퍼스 5.5 (가장 똑똑함)", {"provider": "claude-subscription-directsdk-experimental",
+                                       "model": "claude-opus-5-5[1m]", "spoken": "클로드 오퍼스 5.5", "tag": "opus"}),
     ("클로드 하이쿠 5.5 (클라우드, 빠름)", {"provider": "anthropic", "model": "claude-haiku-5-5", "spoken": "클로드의 하이쿠 5.5"}),
     ("클로드 소네트 5.5 (클라우드)", {"provider": "anthropic", "model": "claude-sonnet-5-5", "spoken": "클로드의 소네트 5.5"}),
     ("클로드 오퍼스 5.5 (클라우드, 가장 똑똑함)", {"provider": "anthropic", "model": "claude-opus-5-5", "spoken": "클로드의 오퍼스 5.5"}),
@@ -178,6 +185,11 @@ class Panel:
             labels.append(self.voice_model_var.get())
         self.row(f, "음성 대화 모델", self.combo(self.voice_model_var, labels, 34),
                  "음성 대화에만 적용 (디스코드는 그대로). 클라우드는 빠르지만 대화가 그 회사 서버로 가고 요금이 나와요")
+        step = tk.BooleanVar(value=bool(self.cfg.get("step_up_enabled", True)))
+        self.vars["step_up_enabled"] = step
+        ttk.Checkbutton(f, text="어려운 일은 상위 모델로 넘기기 (하이쿠 → 소네트 → 오퍼스)", variable=step).pack(anchor="w", pady=(6, 0))
+        ttk.Label(f, text="코드·여러 단계 문제·깊은 분석, 실패했을 때, '아니 그게 아니라' 하고 되물을 때 한 단계 위 모델이 처리해요",
+                  foreground="#777", font=("Malgun Gothic", 8)).pack(anchor="w", padx=22)
         ttk.Button(f, text="지금 새 대화로 시작 (이전 대화 잊기)", command=self.new_conversation).pack(anchor="w", pady=10)
         ttk.Label(f, text="이름·취향 같은 중요한 사실은 헤르메스 장기 메모리에 따로 남아서, 새 대화에서도 기억해요.\n"
                           "대화가 아주 길어지면 앞부분은 요약돼서 이어져요.",

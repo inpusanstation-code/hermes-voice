@@ -13,3 +13,8 @@ logs/
 
 # Generated voice samples (tts_samples.py makes them again)
 samples/*.wav
+
+# timers/alarms set by voice (extras.py)
+reminders.json
+# nightly self-improvement: test-set recordings of the user's voice, backups, history (self_improve.py)
+learned/

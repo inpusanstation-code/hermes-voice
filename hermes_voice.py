@@ -39,6 +39,7 @@ from PIL import Image, ImageDraw
 from pynput import keyboard
 from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures
 
+import extras
 import ko_normalize
 import refine
 
@@ -101,6 +102,23 @@ DEFAULTS = {
     # Which model answers the VOICE conversation (Discord etc. keep Hermes' global model). None = Hermes' default
     # (local Strata); else {"provider", "model", "spoken"} sent with each request, e.g. a cloud model via its API.
     "voice_model": None,
+    # Step-up: the voice model answers first; when it judges the job too hard ([STEP_UP]), fails, or the user
+    # pushes back on its answer, the same request goes one model up. Each runs in its own Hermes conversation
+    # (a conversation keeps the model it started with) and is told what happened before.
+    "step_up_enabled": True,
+    "voice_model_ladder": [
+        {"provider": "claude-subscription-directsdk-experimental", "model": "claude-haiku-5-5[1m]",
+         "spoken": "클로드 하이쿠 5.5", "tag": "haiku"},
+        {"provider": "claude-subscription-directsdk-experimental", "model": "claude-sonnet-5-5[1m]",
+         "spoken": "클로드 소네트 5.5", "tag": "sonnet"},
+        {"provider": "claude-subscription-directsdk-experimental", "model": "claude-opus-5-5[1m]",
+         "spoken": "클로드 오퍼스 5.5", "tag": "opus"},
+    ],
+    # 'only when you're not confident' let Haiku start a code review itself (06:09): name the kinds instead
+    "step_up_rule": ("[음성 앱 메모(모델 넘기기): 앱 열기·닫기, 유튜브·사이트 열기, 검색해서 요약, 시간·날씨, 지도, 잡담은 절대 넘기지 "
+                     "말고 직접 해라. 반대로 코드나 파일 내용을 읽고 분석·작성·수정하는 일, 오류 원인 찾기처럼 여러 단계에 "
+                     "걸친 문제 해결, 깊은 분석·비교·계획 세우기는 네가 할 수 있을 것 같아도 무조건 넘겨라. 넘길 때는 도구를 "
+                     "하나도 쓰지 말고 답 전체를 '[STEP_UP]' 한 단어로만 해라. 그러면 더 강한 모델이 이어서 처리한다.]"),
     "cloud_default": {"provider": "anthropic", "model": "claude-haiku-5-5", "spoken": "클로드의 하이쿠 5.5"},
     "clean_requests": True,         # tidy what the user said (fillers, repeats, '…해 달라고' -> '…해 줘') before Hermes
     # Typeless-style rewrite by the local model (refine.py): keep only the final version of a changed mind
@@ -241,7 +259,9 @@ DEFAULTS = {
         "레지스트리는 어떤 경우에도 수정하지 마라. "
         "도구나 명령이 실패하면 오류 메시지를 그대로 읽지 말고, 무엇이 왜 실패했는지와 어떻게 하면 되는지를 "
         "사람 말로 1~2문장으로 설명하라. "
-        "실제로 끝나지 않은 작업을 끝났다고 말하지 마라."),
+        "실제로 끝나지 않은 작업을 끝났다고 말하지 마라. "
+        "사용자가 음성으로 남긴 메모·할 일은 C:/Users/incho/Documents/Hermes_Workspace/voice_notes.md 에 있다 "
+        "(메모 추가·읽기·지우기와 타이머·알람·영상 멈춤 같은 명령은 음성 앱이 직접 처리하니, 너에게 오면 그 파일을 읽어서 도와라)."),
 }
 CONFIG = {**DEFAULTS, **(json.loads((APP_DIR / "config.json").read_text(encoding="utf-8"))
                          if (APP_DIR / "config.json").exists() else {})}
@@ -903,12 +923,40 @@ _VOCAB_LIST = re.compile(rf"(?:^|(?<=\s))(?:아,?\s*)?{_VOCAB}(?:\s*,\s*{_VOCAB}
 _KEO = re.compile(r"(?<![가-힣])커(?=\s?(달라고|달라|줘|봐|보라고|줄래|라고))")   # '유튜브 좀 커달라고' = 켜달라고
 
 
+_LEARNED_FIXES = APP_DIR / "learned" / "asr_fixes.json"
+_learned_cache: dict = {"mtime": None, "rules": []}
+
+
+def learned_fixes() -> list[tuple[re.Pattern, str]]:
+    """Fix rules the nightly self-improvement learned (self_improve.py): 'wrong' matched with any spacing, not
+    inside a longer word. Re-read whenever the file changes (and gone again after a rollback)."""
+    try:
+        mtime = _LEARNED_FIXES.stat().st_mtime
+    except OSError:
+        _learned_cache.update(mtime=None, rules=[])
+        return []
+    if mtime != _learned_cache["mtime"]:
+        rules = []
+        try:
+            for r in json.loads(_LEARNED_FIXES.read_text(encoding="utf-8")):
+                key = r.get("wrong_key") or ""
+                if len(key) >= 2 and r.get("right"):
+                    rules.append((re.compile(r"(?<![가-힣])" + r"\s?".join(map(re.escape, key))), r["right"]))
+        except (OSError, ValueError, re.error):
+            log.exception("learned asr fixes unreadable")
+        _learned_cache.update(mtime=mtime, rules=rules)
+    return _learned_cache["rules"]
+
+
 def fix_asr(text: str) -> str:
     fixed = _VOCAB_LIST.sub("", text).strip()
     if _TARGET_WORD.search(fixed):
         fixed = _KEO.sub("켜", fixed)
     for pat, rep in _ASR_FIXES:
         fixed = pat.sub(rep, fixed)
+    if len(norm(fixed)) <= 30:          # learned rules: short commands only - '다들하고' is also a real phrase
+        for pat, rep in learned_fixes():   # ('모두가 다들하고 있어'), and misheard commands are what hurts
+            fixed = pat.sub(rep, fixed)
     if fixed != text:
         log.info("asr fix: %s -> %s", text, fixed)
     return fixed
@@ -1133,6 +1181,8 @@ def tone(freq: float, ms: int, vol: float = 0.25) -> np.ndarray:
 
 BEEP_START = np.concatenate([tone(660, 90), tone(880, 110)])
 BEEP_END = np.concatenate([tone(880, 90), tone(560, 130)])
+CHIME = np.concatenate([tone(988, 120), tone(0.0001, 60, 0.0), tone(1319, 160), tone(0.0001, 60, 0.0), tone(988, 120),
+                        tone(1319, 220)])                     # reminders / alarms
 
 
 # ── sentence splitting for streamed replies ──────────────────────────────────────────────────
@@ -1185,6 +1235,14 @@ class HermesVoice:
         self.turn_note = ""             # one-shot note appended to the next Hermes message
         self.last_answer = ""           # Hermes' previous answer: '계속해' continues from it instead of restarting
         self.last_request = ""          # the user's previous request (carried into a fresh conversation)
+        # step-up (Haiku -> Sonnet -> Opus): which model this turn uses, and what the last answer needed
+        self.model_override: dict | None = None
+        self.can_step_up = False
+        self.step_up_requested = False
+        self.turn_failed = False
+        self.last_tier = 0
+        # media keys, timers/alarms/reminders, voice notes: answered by the app itself (extras.py)
+        self.extras = extras.Extras(self, log)
         self.session_turns = 0          # turns in the current Hermes conversation (capped: conversation_max_turns)
         self.last_reject_t = 0.0        # when a phrase was last ignored as 'not the user'
         self.auto_escalate = False      # an error happened and an escalation preset exists
@@ -2112,6 +2170,10 @@ class HermesVoice:
                     restart_app()
                 if self.handle_speaker(text):
                     continue
+                sc = strata_command(text)
+                if sc:                                    # '스트라타 켜 줘 / 꺼 줘 / 켜져 있어?': by hand, here
+                    self.handle_strata(sc)
+                    continue
                 if is_not_called(text):                   # '안 불렀다고' / '그건 티비 소리라고': our mistake
                     log.info("user says we were not called: %s", text)
                     self.cancel_jobs("not called")
@@ -2155,6 +2217,8 @@ class HermesVoice:
                 if self.handle_voice(text):
                     if self.awaiting_voice:                   # tour finished: give time to pick a name
                         timeout = CONFIG["question_followup_sec"]
+                    continue
+                if self.extras.handle(text):             # media / timers / notes: instant, no Hermes
                     continue
                 if self.handle_volume(text):
                     continue
@@ -2220,7 +2284,14 @@ class HermesVoice:
                 if raw_note:
                     self.turn_note = (self.turn_note + " " + raw_note).strip()
                 self.detached = False
-                answer = self.run_turn(request, self.session_for_request(session_id))
+                tier = 0                                 # step-up: start higher when the last answer missed
+                if model_ladder() and self.last_answer:
+                    if follow and getattr(self, "last_tier", 0):
+                        tier = self.last_tier            # '계속해' stays with the model that answered
+                    elif is_pushback(text):
+                        tier = getattr(self, "last_tier", 0) + 1
+                        log.info("pushback on the last answer -> one model up: %s", text[:80])
+                answer = self.run_tiered(request, self.session_for_request(session_id), tier)
                 if self.detached:                        # still running in the background: listen again now
                     self.detached = False
                     self.last_request = request
@@ -2502,7 +2573,7 @@ class HermesVoice:
                 self.say("모델 목록을 가져오지 못했어요. 헤르메스가 켜져 있는지 확인해 주세요.")
                 return True
             self.say(f"지금 음성 대화는 {voice_model_spoken()}로 대답하고 있어요." if CONFIG.get("voice_model")
-                     else f"지금은 {data['current']['spoken']} 모델이에요.")
+                     else f"지금은 {spoken_model_name(data['current'])} 모델이에요.")
             if action == "list":
                 self.say(describe_models(data) + " 바꿀 모델을 말해 주세요.")
                 self.awaiting_model = True
@@ -2605,6 +2676,23 @@ class HermesVoice:
             self.say(f"지금 목소리 볼륨은 {round(CONFIG['tts_volume'] * 100)}퍼센트예요.")
         return True
 
+    def reload_learning(self) -> None:
+        """After the nightly self-improvement (or its rollback): the voice profile it may have changed. Fix rules
+        (learned_fixes) and config.json thresholds are picked up on their own when the files change."""
+        self.speaker = SpeakerID()
+        log.info("voice profile reloaded after self-improve (%d enrolled, %d learned, %d background)",
+                 len(self.speaker.user), len(self.speaker.user_auto), len(self.speaker.bg))
+
+    def announce(self, line: str) -> None:
+        """A reminder going off: chime + the sentence, whether or not a conversation is running."""
+        self.show("Hermes", "⏰ " + line)
+        self.remember_spoken(line)
+        try:
+            self.play(CHIME)
+            self.play(cached_speech(line))
+        except Exception:
+            log.exception("announce failed")
+
     def say(self, text: str) -> None:
         if self.barge_text is not None or not self.text_q.empty():
             return                                   # the user just interrupted: answer them, don't talk over
@@ -2630,6 +2718,46 @@ class HermesVoice:
         return " ".join(s for t, s in getattr(self, "spoken_log", []) if now - t < 90)
 
     # ── one turn: stream Hermes' reply and speak it sentence by sentence ──
+    def run_tiered(self, request: str, session_id: str, tier: int = 0) -> str:
+        """One request through the step-up ladder: the voice model first; on [STEP_UP] or a failure the same
+        request goes to the next model (its own conversation '<id>-sonnet' etc., told what happened)."""
+        ladder = model_ladder()
+        if not ladder:
+            return self.run_turn(request, session_id)
+        tier = min(tier, len(ladder) - 1)
+        base_note, reason = self.turn_note, ""
+        while True:
+            m, top = ladder[tier], tier == len(ladder) - 1
+            self.model_override = m if tier else None          # tier 0 = the voice model itself
+            self.can_step_up = not top
+            self.step_up_requested = self.turn_failed = False
+            note = base_note
+            if reason:
+                note = (note + " " + f"[음성 앱 메모: 이 요청은 더 가벼운 모델이 {reason}. 지금까지 대화의 마지막 요청은 "
+                                     f"'{self.last_request[:150]}', 그 답은 '{self.last_answer[:200]}'였다. 네가 끝까지 "
+                                     "처리해라.]").strip()
+            if not top:
+                note = (note + " " + CONFIG["step_up_rule"]).strip()
+            self.turn_note = note
+            sid = session_id if tier == 0 else f"{session_id}-{m.get('tag') or tier}"
+            log.info("model tier %d (%s) for: %s", tier, m["model"], request[:80])
+            try:
+                answer = self.run_turn(request, sid)
+            finally:
+                self.model_override, self.can_step_up = None, False
+            stepped = self.step_up_requested or self.turn_failed
+            if stepped and not top and not self.interrupt.is_set() and not self.detached:
+                reason = "어렵다고 넘겼다" if self.step_up_requested else "처리하다 실패했다"
+                tier += 1
+                log.warning("step up -> %s (%s): %s", ladder[tier]["model"], reason, request[:80])
+                self.say(f"조금 어려운 일이라 {ladder[tier]['spoken']}에게 넘길게요.")
+                continue
+            self.last_tier = tier
+            if tier and answer:                         # the voice model should know what was done above it
+                self.turn_note = (f"[음성 앱 메모: 바로 앞 요청 '{request[:150]}'은 {m['spoken']}이(가) 처리했고, 답은 "
+                                  f"'{answer[:250]}'였다.]")
+            return answer
+
     def run_turn(self, text: str, session_id: str) -> None:
         self.set_state(THINKING)
         t0 = time.time()
@@ -2649,6 +2777,9 @@ class HermesVoice:
         self.more = []                       # sentences beyond the spoken limit: '계속' reads them
 
         def speak_or_hold(s: str) -> None:
+            if "STEP_UP" in s:                   # the model hands the job up: not for the user's ears
+                self.step_up_requested = True
+                return
             if _PLAN_TALK.search(s):             # Hermes thinking out loud: never read to the user
                 log.info("not spoken (Hermes' own plan): %s", s[:120])
                 return
@@ -2876,6 +3007,9 @@ class HermesVoice:
                 sentences.put(game_pause_message(game))
                 self.end_after_turn = True
                 answer, pending = [], ""
+            elif getattr(self, "can_step_up", False):  # a stronger model is next: let it try before explaining
+                self.turn_failed = True
+                answer, pending = [], ""
             else:
                 offer = self.offer_escalation(text, exc)
                 sentences.put(explain_error(exc))
@@ -2890,6 +3024,10 @@ class HermesVoice:
                     sentences.put(game_pause_message(game))
                     self.end_after_turn = True
                     answer, pending = [], ""
+                elif getattr(self, "can_step_up", False):
+                    log.warning("error reply, handing up: %s", raw[:200])
+                    self.turn_failed = True
+                    answer, pending = [], ""
                 else:
                     offer = self.offer_escalation(text, raw)
                     sentences.put(explain_error(raw))
@@ -2897,6 +3035,10 @@ class HermesVoice:
                     answer, pending = [offer], ""
             # no tidy-line bits; a lone '정' (no newline before it) stays, so the degenerate-reply retry sees it
             answer = [re.sub(r"\n\s*정리?\s*$", "", cut_tool_markup("".join(answer)).split(TIDY_MARK)[0])]
+            if "STEP_UP" in answer[0]:                   # handed up (possibly without a sentence end): say nothing
+                log.info("model handed the job up: %r", answer[0][:80])
+                self.step_up_requested = True
+                answer, pending = [""], ""
             reply = norm("".join(answer))
             # also '700' / '죄송합니다. 700' (17:51): an apology or 'yes' around a fragment is still a fragment
             core = norm(re.sub(r"(죄송합니다|죄송해요|네|알겠습니다|알겠어요)[.,!]?", "", "".join(answer)))
@@ -3000,7 +3142,7 @@ class HermesVoice:
                                                          + (f"\n{CONFIG['tidy_line_rule']}"
                                                             if CONFIG.get("hermes_tidy_line") else "")}],
                 "model_options": {"reasoning": {"enabled": False}}}
-        vm = CONFIG.get("voice_model")
+        vm = getattr(self, "model_override", None) or CONFIG.get("voice_model")   # step-up picks a higher one
         if vm and vm.get("provider") and vm.get("model"):     # this conversation only: Hermes honours an
             body.update(provider=vm["provider"], model=vm["model"])   # explicit provider+model per request
         req = urllib.request.Request(CONFIG["api_url"], data=json.dumps(body).encode(), headers={
@@ -3098,6 +3240,33 @@ class HermesVoice:
                     self.start_session()
             elif job.cancelled or not job.background:
                 self.drop_job(job)
+
+    def handle_strata(self, action: str) -> None:
+        log.info("strata by voice: %s", action)
+        if action == "status":
+            out = strata_control("status", timeout=30)
+            on, manual = "running=yes" in out, "mode=manual" in out
+            self.say(("스트라타는 지금 켜져 있어요." if on else "스트라타는 지금 꺼져 있어요.")
+                     + (" 직접 켜고 끄는 모드예요." if manual else " 게임에 따라 자동으로 켜고 끄는 모드예요."))
+            return
+        if action == "auto":
+            strata_control("auto", timeout=30)
+            self.say("이제 스트라타는 다시 자동으로 켜고 꺼요. 게임을 하면 꺼지고, 게임이 끝나면 켜져요.")
+            return
+        if action == "on":
+            if strata_running():
+                self.say("스트라타는 이미 켜져 있어요.")
+                return
+            self.say("스트라타를 켤게요. 모델을 올리는 데 1분쯤 걸려요.")
+            threading.Thread(target=strata_control, args=("on",), daemon=True).start()
+            return
+        if not strata_running():
+            strata_control("manual", timeout=30)
+            self.say("스트라타는 이미 꺼져 있어요. 직접 켜기 전까지 꺼진 채로 둘게요.")
+            return
+        out = strata_control("off")
+        self.say("스트라타를 껐어요. 직접 켜기 전까지 자동으로 켜지지 않아요." if "stopped" in out
+                 else "스트라타를 끄지 못했어요. 로그를 확인해 볼게요.")
 
     def handle_job_event(self, ev: JobEvent) -> None:
         """A background request needs an approval, or finished: say so naturally and give the answer."""
@@ -3531,6 +3700,29 @@ def voice_model_spoken() -> str:
     return (vm.get("spoken") or vm.get("model")) if vm else "헤르메스 기본 로컬 모델"
 
 
+def model_ladder() -> list[dict] | None:
+    """The step-up models from the voice model upward (Haiku -> Sonnet -> Opus), or None when step-up is off or
+    the voice model is not on the ladder."""
+    if not CONFIG.get("step_up_enabled"):
+        return None
+    vm, ladder = CONFIG.get("voice_model"), CONFIG.get("voice_model_ladder") or []
+    if not vm:
+        return None
+    i = next((k for k, m in enumerate(ladder) if m["model"] == vm.get("model") and m["provider"] == vm.get("provider")),
+             None)
+    return ladder[i:] if i is not None and len(ladder) - i > 1 else None
+
+
+_PUSHBACK = re.compile(r"(아니\s?그게|그게\s?아니|왜\s?안\s?(해|돼|되|했)|못\s?(알아|하|찾)|다시\s?(해|해봐|해\s?줘|찾아)|제대로|"
+                       r"틀렸|안\s?되잖|안\s?했잖|못\s?했잖|엉뚱|이상한\s?(소리|거)|그거\s?아니)")
+
+
+def is_pushback(text: str) -> bool:
+    """'아니 그게 아니라', '왜 안 해', '다시 해 봐', '제대로 해': the last answer missed. Short remarks only - a long
+    new request that happens to contain '다시' is a new request."""
+    return len(norm(text)) <= 40 and bool(_PUSHBACK.search(text))
+
+
 def brain_command(text: str) -> str | None:
     """'클라우드로 바꿔' -> 'cloud', '로컬로 바꿔 / 기본 모델로 돌려' -> 'local' (the voice conversation only)."""
     t = text.replace(" ", "")
@@ -3543,18 +3735,71 @@ def brain_command(text: str) -> str | None:
     return None
 
 
+_PROVIDER_WORDS = [("claude", "클로드"), ("anthropic", "클로드"), ("gemini", "제미나이"), ("google", "구글"),
+                   ("copilot", "코파일럿"), ("openai", "오픈에이아이"), ("strata", "스트라타"), ("ollama", "올라마")]
+_SPOKEN_MODEL_WORDS = {"sonnet": "소네트", "opus": "오퍼스", "haiku": "하이쿠", "fable": "페이블", "flash": "플래시",
+                       "pro": "프로", "argon": "아르곤", "qwen": "큐웬", "gemma": "젬마"}
+
+
+def spoken_model_name(cur: dict) -> str:
+    """A name to say out loud. A provider Hermes has no Korean name for came out raw
+    ('claude-subscription-directsdk-experimental의 sonnet'); make it '클로드 구독의 소네트'."""
+    spoken = cur.get("spoken") or ""
+    if not re.search(r"[a-z]+-[a-z]+-", spoken):
+        return spoken
+    prov = (cur.get("provider") or "").lower()
+    name = next((ko for en, ko in _PROVIDER_WORDS if en in prov), prov.split("-")[0])
+    if "subscription" in prov:
+        name += " 구독"
+    model = cur.get("model") or ""
+    parts = [_SPOKEN_MODEL_WORDS.get(p, p) for p in re.split(r"[-_\s]+", model.lower()) if p]
+    return f"{name}의 {' '.join(parts)}"
+
+
+_HERMES_PY: Path | None = None       # a Hermes venv that can really import Hermes (found once, then reused)
+
+
+def hermes_python(env: dict) -> Path | None:
+    """The newest Hermes venv that can import hermes_cli. 'Newest' alone broke on 11-17: Hermes left a
+    half-made environment (no hermes_cli, so switch_model.py died with ModuleNotFoundError and '모델 뭐야'
+    got '목록을 가져오지 못했어요')."""
+    global _HERMES_PY
+    if _HERMES_PY is not None and _HERMES_PY.exists():
+        return _HERMES_PY
+    venvs = sorted((HERMES_HOME / "installs").glob("*/environments/*/venv/Scripts/python.exe"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    for py in venvs:
+        try:
+            ok = subprocess.run([str(py), "-c", "import hermes_cli.inventory"], capture_output=True, timeout=60,
+                                env=env, creationflags=NO_WINDOW).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        if ok:
+            _HERMES_PY = py
+            log.info("switch_model: using Hermes venv %s", py.parent.parent.parent.name)
+            return py
+        log.warning("switch_model: skipping Hermes venv without hermes_cli: %s", py.parent.parent.parent.name)
+    return None
+
+
 def run_switch_model(*args: str, timeout: float = 120) -> dict | None:
     """switch_model.py runs in Hermes' own venv (it uses Hermes' provider catalog and config writer)."""
-    venvs = sorted((HERMES_HOME / "installs").glob("*/environments/*/venv/Scripts/python.exe"),
-                   key=lambda p: p.stat().st_mtime)
-    if not venvs:
-        log.error("switch_model: Hermes venv not found")
-        return None
+    global _HERMES_PY
     env = {**os.environ, "HERMES_HOME": str(HERMES_HOME), "PYTHONPATH": str(HERMES_HOME / "hermes-agent"),
            "PYTHONIOENCODING": "utf-8"}
+    py = hermes_python(env)
+    if py is None:
+        log.error("switch_model: no Hermes venv can import hermes_cli")
+        return None
     try:
-        r = subprocess.run([str(venvs[-1]), str(SWITCH_MODEL_PY), *args], capture_output=True, timeout=timeout,
+        r = subprocess.run([str(py), str(SWITCH_MODEL_PY), *args], capture_output=True, timeout=timeout,
                            env=env, creationflags=NO_WINDOW)
+        if r.returncode != 0 and b"ModuleNotFoundError" in r.stderr:      # that venv broke since: look again
+            _HERMES_PY = None
+            py = hermes_python(env)
+            if py is not None:
+                r = subprocess.run([str(py), str(SWITCH_MODEL_PY), *args], capture_output=True, timeout=timeout,
+                                   env=env, creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
         log.error("switch_model %s timed out", args)
         return None
@@ -3577,7 +3822,10 @@ def describe_models(data: dict) -> str:
             parts.append("깃허브 코파일럿으로도 클로드, 제미나이, 지피티 모델을 쓸 수 있어요")
             continue
         if names:
-            parts.append(f"{p['name']}는 {', '.join(names[:5])}")
+            label = p["name"]
+            if not re.search(r"[가-힣]", label):          # 'Claude Subscription DirectSDK (Experimental)'
+                label = spoken_model_name({"provider": p["provider"], "model": "", "spoken": "x-x-"}).rstrip("의 ")
+            parts.append(f"{label}{'은' if has_batchim(label) else '는'} {', '.join(names[:5])}")
     return "고를 수 있는 모델은 " + ". ".join(parts) + "."
 
 
@@ -4281,9 +4529,8 @@ def explain_error(raw: object) -> str:
     if not service_up("http://127.0.0.1:8642/health"):
         return ("헤르메스 게이트웨이가 꺼져 있어서 연결이 안 돼요. 감시 프로그램이 자동으로 다시 켜니까 1분쯤 뒤에 "
                 "다시 불러 주세요.")
-    if not service_up("http://127.0.0.1:8080/v1/models"):
-        return ("로컬 모델 스트라타가 꺼져 있어요. 게임 중이라 꺼졌거나 재시작하는 중일 수 있어요. 1~2분 뒤 자동으로 "
-                "켜지니 그때 다시 말해 주세요.")
+    if not service_up("http://127.0.0.1:8080/v1/models") and "strata" in str(CONFIG.get("voice_model") or "strata"):
+        return ("로컬 모델 스트라타가 꺼져 있어요. 스트라타 켜 줘 라고 말하면 켤게요. 켜지는 데 1분쯤 걸려요.")
     if re.search(r"connection|refused|reset|10054|10061|remote end", text, re.I):
         return "헤르메스와의 연결이 중간에 끊겼어요. 서비스가 재시작되는 중이었을 수 있어요. 다시 한 번 말해 주세요."
     return ("작업 중에 예상하지 못한 오류가 났어요. 자세한 내용은 로그에 남겨 뒀어요. 필요하면 상위 모델에게 넘겨서 "
@@ -4654,6 +4901,42 @@ class Bubble:
         self.root.after(100, self.poll)
 
 
+STRATA_CONTROL = Path(os.environ["LOCALAPPDATA"]) / "Strata" / "Strata_Control.ps1"
+_STRATA_WORD = r"(스트라타|스트래타|strata|로컬\s?서버)"
+
+
+def strata_control(action: str, timeout: int = 180) -> str:
+    """Strata_Control.ps1 -Action on|off|status|auto: Strata is turned on and off by hand (the game watcher no
+    longer restarts it on its own while the mode is 'manual')."""
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(STRATA_CONTROL),
+                            "-Action", action], capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
+        return r.stdout.decode("utf-8", "replace").strip()
+    except Exception as exc:
+        log.exception("strata control %s failed", action)
+        return f"error {exc}"
+
+
+def strata_running() -> bool:
+    return "running=yes" in strata_control("status", timeout=30)
+
+
+def strata_command(text: str) -> str | None:
+    """'스트라타 켜 줘' -> on, '스트라타 꺼' -> off, '스트라타 켜져 있어?' -> status, '스트라타 자동으로' -> auto."""
+    t = (text or "").replace(" ", "").lower()
+    if not re.search(_STRATA_WORD.replace(r"\s?", ""), t):
+        return None
+    if re.search(r"(자동|알아서)", t):
+        return "auto"
+    if re.search(r"(켜져|꺼져|상태|돌아가|살아있|떠있|어때|있어\?|있나|있냐)", t) and not re.search(r"(켜줘|꺼줘|켜라|꺼라)", t):
+        return "status"
+    if re.search(r"(꺼|끄|멈춰|중지|내려|종료|닫아)", t):
+        return "off"
+    if re.search(r"(켜|시작|실행|띄워|올려|돌려)", t):
+        return "on"
+    return None
+
+
 def escalation_menu() -> pystray.Menu:
     """Tray submenu for the error hand-over preset (shared with Hermes via escalations\\defaults.json)."""
     presets = [("claude", "fable"), ("claude", "opus"), ("claude", "sonnet"), ("claude", "haiku"),
@@ -4745,6 +5028,13 @@ def main() -> None:
                                 [str(APP_DIR / ".venv" / "Scripts" / "pythonw.exe"),
                                  str(APP_DIR / "settings_panel.py")], cwd=str(APP_DIR))),
                             pystray.MenuItem("에러 해결 기본값", escalation_menu()),
+                            pystray.MenuItem("로컬 모델 Strata", pystray.Menu(
+                                pystray.MenuItem("켜기", lambda i, _: threading.Thread(
+                                    target=strata_control, args=("on",), daemon=True).start()),
+                                pystray.MenuItem("끄기", lambda i, _: threading.Thread(
+                                    target=strata_control, args=("off",), daemon=True).start()),
+                                pystray.MenuItem("자동으로 켜고 끄기 (게임 감지)", lambda i, _: threading.Thread(
+                                    target=strata_control, args=("auto",), daemon=True).start()))),
                             pystray.MenuItem("로그 열기", lambda i, _: os.startfile(
                                 APP_DIR / "logs" / "hermes-voice.log")),
                             pystray.MenuItem("앱 다시 시작", lambda i, _: (i.stop(), restart_app())),
