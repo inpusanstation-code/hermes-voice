@@ -52,7 +52,7 @@ DEFAULTS = {
     "wake_threshold": 0.6,          # openWakeWord score a frame must clear (higher = stricter)
     "wake_confirm_frames": 2,       # consecutive frames over threshold to fire (a real call is only 2-3 frames over)
     "wake_user_min": 0.6,           # a wake clip below this to the enrolled voice...
-    "wake_tv_margin": 0.1,          # ...and this much closer to the TV bank is the TV: ignored
+    "wake_tv_margin": 0.05,         # a wake clip this much closer to the TV bank than to the user: ignored
     "wake_retry_sec": 10,           # a second call within this after an ignored one always starts
     "silence_sec": 1.2,             # end of utterance after this much silence
     "first_listen_sec": 7,          # after wake: wait this long for speech to start
@@ -135,16 +135,23 @@ DEFAULTS = {
     "barge_echo_margin": 2.5,       # user speech must be this much louder than our estimated echo
     "barge_frames": 4,              # ...for this many 80 ms frames in a row to interrupt us
     "speaker_id_enabled": True,     # after '내 목소리 등록해줘': ignore speech that sounds more like other voices (TV)
-    "speaker_accept_sim": 0.75,     # this close to the enrolled voice = the user, whatever the background says
+    # was 0.75 'whatever the background says'; with learned user samples TV clips reach 0.75-0.84 on 'user', so
+    # only the margin over the TV bank decides now (0.06: TV 0/157, real requests 41/41 on the saved recordings)
+    "speaker_accept_sim": 0.92,     # this close to the enrolled voice = the user, whatever the background says
     "speaker_min_sim": 0.6,         # similarity to the enrolled voice a phrase needs at least
-    "speaker_margin": 0.0,          # ...and it must be this much closer to the user than to learned background voices
+    "speaker_margin": 0.06,          # ...and it must be this much closer to the user than to learned background voices
     "speaker_trim_sim": 0.67,       # 1.5-s stretches at least this close to the enrolled voice are 'the user speaking':
                                     # the phrase is cut to them, and a capture ends once they stop (TV still going)
     "speaker_window_sim_busy": 0.68,  # while we speak/think, a 2-s stretch must be this close to the user
     "speaker_listen_sim": 0.68,     # while waiting for the user's reply this much is enough (TV reached 0.64-0.67)
     "speaker_reply_sim": 0.66,      # a short phrase with a window this close is written down; kept only if it is a reply
-    "speaker_strong_sim": 0.66,     # a 'clearly the user' 1.5-s window: this close to them...
-    "speaker_strong_margin": 0.08,  # ...and this much closer to them than to the TV bank
+    "speaker_strong_sim": 0.74,     # a 'clearly the user' 1.5-s window: this close to them (0.66 before the learned
+                                    # user samples lifted every score; saved TV recordings passing: 15 -> 7 of 157)...
+    "speaker_strong_margin": 0.14,  # ...and this much closer to them than to the TV bank
+    "speaker_learn_user_sim": 0.72,     # a request this close to the ENROLLMENT lines...
+    "speaker_learn_user_margin": 0.15,  # ...and this far above the TV bank becomes one more user sample
+    "speaker_user_auto_max": 20,
+    "speaker_window_extra": 0.16,   # a 2-s stretch must beat the TV bank by speaker_margin + this (0.08 before)
     "speaker_learn_bg_below": 0.52, # only phrases this unlike the user are learned as background (was 0.6)
     "speaker_trim_bg_margin": 0.05,  # a 1.5-s stretch is 'the user' when this much closer to them than to the TV bank
     "speaker_edge_sim": 0.57,       # trimming only removes edge stretches below this (TV alone scores 0.50-0.56)
@@ -347,8 +354,9 @@ class SpeakerID:
             data = json.loads(self.PROFILE.read_text(encoding="utf-8"))
             self.user = [np.array(e, np.float32) for e in data.get("user", [])]
             self.bg = [np.array(e, np.float32) for e in data.get("bg", [])]
+            self.user_auto = [np.array(e, np.float32) for e in data.get("user_auto", [])]
         except (OSError, ValueError):
-            self.user, self.bg = [], []
+            self.user, self.bg, self.user_auto = [], [], []
         self.prune_background()
 
     def prune_background(self) -> None:
@@ -366,6 +374,35 @@ class SpeakerID:
     @property
     def enrolled(self) -> bool:
         return len(self.user) >= 3
+
+    @property
+    def ubank(self) -> list[np.ndarray]:
+        """The user's voice: the 5 enrollment lines plus phrases learned from real requests. Five lines alone kept
+        the user near 0.74 and 5 of 41 real requests fell below the TV; with the learned ones they score ~0.86."""
+        return self.user + self.user_auto
+
+    def learn_user(self, audio: np.ndarray) -> bool:
+        """Keep a real request as one more sample of the user's voice - only when it is clearly theirs judged by
+        the ENROLLMENT lines alone (so a learned sample never vouches for the next one, and the TV cannot creep
+        in the way it did when 'confident' phrases were learned before: 5 -> 19 samples, TV at 0.95)."""
+        if not self.enrolled:
+            return False
+        try:
+            e = self.embed(audio)
+        except Exception:
+            return False
+        if e is None:
+            return False
+        su, sb = self._sim(e, self.user), self._sim(e, self.bg)
+        if su < CONFIG["speaker_learn_user_sim"] or su < sb + CONFIG["speaker_learn_user_margin"]:
+            return False
+        if self.user_auto and max(float(e @ u) for u in self.user_auto) > 0.97:
+            return False                                   # the same phrase twice
+        self.user_auto = (self.user_auto + [e])[-CONFIG["speaker_user_auto_max"]:]
+        self.save()
+        log.info("speaker: learned the user's voice from a request (enrolled %.2f, background %.2f; %d learned)",
+                 su, sb, len(self.user_auto))
+        return True
 
     def embed(self, audio: np.ndarray) -> np.ndarray | None:
         if len(audio) < ENGINE_RATE * 0.8:                       # too short to say anything about the voice
@@ -394,7 +431,7 @@ class SpeakerID:
         the background bank scores higher (missing their reply ends the conversation).
         strict: we are speaking/thinking, so the phrase could cut us off: a 2-s stretch must be clearly theirs."""
         if self.user and not self.PROFILE.exists():          # deleted from the settings panel
-            self.user, self.bg = [], []
+            self.user, self.bg, self.user_auto = [], [], []
         if not (CONFIG["speaker_id_enabled"] and self.enrolled):
             return True, 0.0, 0.0
         try:
@@ -404,7 +441,7 @@ class SpeakerID:
             return True, 0.0, 0.0
         if e is None:
             return True, 0.0, 0.0                                # '응' is too short to judge: let it through
-        su, sb = self._sim(e, self.user), self._sim(e, self.bg)
+        su, sb = self._sim(e, self.ubank), self._sim(e, self.bg)
         # clearly the user's voice -> yes; otherwise only when closer to the user than to the background.
         # The user profile is ONLY what was read at enrollment: learning 'confident' phrases let TV voices that
         # slipped through once creep into it until they looked like the user (5 -> 19 phrases, TV at 0.95).
@@ -456,7 +493,7 @@ class SpeakerID:
                 continue
             if e is None:
                 continue
-            su, sb = self._sim(e, self.user), self._sim(e, self.bg)
+            su, sb = self._sim(e, self.ubank), self._sim(e, self.bg)
             if su >= CONFIG["speaker_reply_sim"] and su >= sb - 0.03:
                 return True
         return False
@@ -476,7 +513,7 @@ class SpeakerID:
                 continue
             if e is None:
                 continue
-            su, sb = self._sim(e, self.user), self._sim(e, self.bg)
+            su, sb = self._sim(e, self.ubank), self._sim(e, self.bg)
             if su >= CONFIG["speaker_strong_sim"] and su >= sb + CONFIG["speaker_strong_margin"]:
                 out.append(i)
         return out
@@ -502,7 +539,7 @@ class SpeakerID:
         except Exception:
             log.exception("speaker embed failed")
             return None
-        return None if e is None else self._sim(e, self.user)
+        return None if e is None else self._sim(e, self.ubank)
 
     def trim_to_user(self, audio: np.ndarray) -> np.ndarray:
         """Cut a phrase down to the stretch where the enrolled voice is (TV before/after removed).
@@ -518,7 +555,7 @@ class SpeakerID:
             except Exception:
                 log.exception("speaker embed failed")
                 e = None
-            su = -1.0 if e is None else self._sim(e, self.user)
+            su = -1.0 if e is None else self._sim(e, self.ubank)
             sims.append((i, su))
             pairs.append((i, su, -1.0 if e is None else self._sim(e, self.bg)))
         cut = self._trim_by_background(audio, pairs, win)
@@ -564,7 +601,7 @@ class SpeakerID:
     def _decide(self, su: float, sb: float, window: bool = False) -> bool:
         if su >= CONFIG["speaker_accept_sim"]:
             return True
-        margin = CONFIG["speaker_margin"] + (0.08 if window else 0.0)   # a short stretch must win clearly
+        margin = CONFIG["speaker_margin"] + (CONFIG["speaker_window_extra"] if window else 0.0)   # a 2-s stretch must win clearly
         return su >= CONFIG["speaker_min_sim"] and su >= sb + margin
 
     def _windows(self, audio: np.ndarray) -> list[tuple[float, float]]:
@@ -575,7 +612,7 @@ class SpeakerID:
         for i in range(0, len(audio) - win + 1, hop):
             e = self.embed(audio[i:i + win])
             if e is not None:
-                out.append((self._sim(e, self.user), self._sim(e, self.bg)))
+                out.append((self._sim(e, self.ubank), self._sim(e, self.bg)))
         return out
 
     def enroll(self, audio: np.ndarray) -> bool:
@@ -611,12 +648,13 @@ class SpeakerID:
         return n
 
     def reset(self) -> None:
-        self.user, self.bg = [], []
+        self.user, self.bg, self.user_auto = [], [], []
         self.save()
 
     def save(self) -> None:
         try:
             self.PROFILE.write_text(json.dumps({"user": [e.round(5).tolist() for e in self.user],
+                                                "user_auto": [e.round(5).tolist() for e in self.user_auto],
                                                 "bg": [e.round(5).tolist() for e in self.bg]}), encoding="utf-8")
         except OSError:
             log.exception("speaker profile save failed")
@@ -1377,8 +1415,8 @@ class HermesVoice:
             if clip is not None and self.speaker.active and len(clip) >= int(0.8 * ENGINE_RATE):
                 e = self.speaker.embed(clip.astype(np.float32))
                 if e is not None:
-                    su, sb = self.speaker._sim(e, self.speaker.user), self.speaker._sim(e, self.speaker.bg)
-                    tv = su < CONFIG["wake_user_min"] and sb >= su + CONFIG["wake_tv_margin"]
+                    su, sb = self.speaker._sim(e, self.speaker.ubank), self.speaker._sim(e, self.speaker.bg)
+                    tv = sb >= su + CONFIG["wake_tv_margin"]
                     retry = time.time() - self.last_wake_reject < CONFIG["wake_retry_sec"]
                     log.info("wake check: user %.2f, background %.2f -> %s", su, sb,
                              "TV (ignored)" if tv and not retry else ("called again: start" if tv else "user"))
@@ -1642,6 +1680,10 @@ class HermesVoice:
             log.info("input: no words in %.1fs (%s)", len(audio) / ENGINE_RATE, exc)
             self.input_status("👂 듣고 있어요")
             return
+        if pre_text is None and text and looks_like_request(text) and not is_not_called(text) \
+                and len(audio) >= 2 * ENGINE_RATE:
+            # passed the plain voice check (no rescue) and is a real request: one more sample of the user's voice
+            threading.Thread(target=self.speaker.learn_user, args=(audio,), daemon=True).start()
         busy = self.barge_ok                             # we are speaking / thinking right now
         log.info("ASR %.1fs (%.1fs audio)%s: %s", time.time() - t, len(audio) / ENGINE_RATE,
                  " [over the app]" if busy or seg.get("busy_at_start") else "", text)
@@ -2427,7 +2469,7 @@ class HermesVoice:
         scores = sorted((sp._sim(e, sp.user) for e in others), reverse=True)
         top = scores[9]                                     # 10th highest: a few mislabelled user phrases can't decide
         log.info("speaker: enrollment check - top background similarity %.2f", top)
-        return top >= CONFIG["speaker_accept_sim"] - 0.02
+        return top >= 0.73                                  # (was accept_sim 0.75 - 0.02; accept_sim is 0.92 now)
 
     def set_voice_model(self, vm: dict | None) -> None:
         save_settings(voice_model=vm)
