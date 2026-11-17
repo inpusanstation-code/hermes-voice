@@ -55,7 +55,7 @@ DEFAULTS = {
     "wake_user_min": 0.6,           # a wake clip below this to the enrolled voice...
     "wake_tv_margin": 0.05,         # a wake clip this much closer to the TV bank than to the user: ignored
     "wake_retry_sec": 10,           # a second call within this after an ignored one always starts
-    "silence_sec": 1.2,             # end of utterance after this much silence
+    "silence_sec": 0.9,             # end of utterance after this much silence (1.2 felt slow; Korean pauses ~0.5-0.8 s)
     "first_listen_sec": 7,          # after wake: wait this long for speech to start
     "followup_sec": 8,              # after an answer: wait this long for a follow-up
     "question_followup_sec": 15,    # ...longer when Hermes ended with a question (model choice, approval)
@@ -64,7 +64,7 @@ DEFAULTS = {
     "speech_over_noise": 2.5,       # speech must also be this many times the noise floor
     "tts_engine": "supertonic",     # "supertonic" (local CPU, natural) | "edge" (cloud, Microsoft)
     "supertonic_voice": "F1",       # F1-F5 / M1-M5 (listen: samples\\)
-    "supertonic_steps": 8,          # 5 (faster) .. 12 (smoother)
+    "supertonic_steps": 6,          # 5 (faster) .. 12 (smoother); 6: the first sentence starts sooner
     "supertonic_speed": 1.05,
     "tts_voice": "ko-KR-SunHiNeural",   # edge voice
     "tts_volume": 1.0,              # assistant voice only (system volume untouched); 0.1 .. 2.0, set by voice
@@ -115,10 +115,11 @@ DEFAULTS = {
          "spoken": "클로드 오퍼스 5.5", "tag": "opus"},
     ],
     # 'only when you're not confident' let Haiku start a code review itself (06:09): name the kinds instead
-    "step_up_rule": ("[음성 앱 메모(모델 넘기기): 앱 열기·닫기, 유튜브·사이트 열기, 검색해서 요약, 시간·날씨, 지도, 잡담은 절대 넘기지 "
-                     "말고 직접 해라. 반대로 코드나 파일 내용을 읽고 분석·작성·수정하는 일, 오류 원인 찾기처럼 여러 단계에 "
-                     "걸친 문제 해결, 깊은 분석·비교·계획 세우기는 네가 할 수 있을 것 같아도 무조건 넘겨라. 넘길 때는 도구를 "
-                     "하나도 쓰지 말고 답 전체를 '[STEP_UP]' 한 단어로만 해라. 그러면 더 강한 모델이 이어서 처리한다.]"),
+    # 07:46-07:53: '오마키 리눅스가 뭐야', '듀얼부팅 좋은 점' were handed off as 'comparison' (62-78 s turns)
+    "step_up_rule": ("[음성 앱 메모(모델 넘기기): 지식 질문, 설명, 뜻 묻기, 장단점·비교, 추천, 뉴스, 검색해서 요약, 앱·사이트 열기·닫기, "
+                     "시간·날씨, 지도, 잡담은 절대 넘기지 말고 네가 바로 답해라. 넘기는 건 딱 세 가지뿐이다: 코드나 파일 내용을 "
+                     "읽고 분석·작성·수정하는 일, 이 PC에서 명령을 여러 번 실행해 가며 오류 원인을 찾는 일, 여러 파일에 걸친 "
+                     "작업 계획 세우기. 이때만 도구를 하나도 쓰지 말고 답 전체를 '[STEP_UP]' 한 단어로만 해라.]"),
     "cloud_default": {"provider": "anthropic", "model": "claude-haiku-5-5", "spoken": "클로드의 하이쿠 5.5"},
     "clean_requests": True,         # tidy what the user said (fillers, repeats, '…해 달라고' -> '…해 줘') before Hermes
     # Typeless-style rewrite by the local model (refine.py): keep only the final version of a changed mind
@@ -206,8 +207,8 @@ DEFAULTS = {
     # '2~4문장, 두세 가지만, 더 궁금한지 물어봐' made every news answer a stub ending in '더 알려드릴까요?', and
     # '계속해' got the same rule again -> the same 2-3 items, re-searched and repeated (01:00-01:03 log).
     "spoken_style": ("[음성 답변 규칙: 이 답은 소리로 읽힌다. 옆 사람에게 말하듯 자연스러운 한국어 구어체로 말해. "
-                     "간단한 질문은 2~4문장, 뉴스·검색 결과처럼 내용이 많은 질문은 중요한 것 네다섯 가지를 각각 한두 문장씩 "
-                     "충분히 말해. 제목·목록·번호·굵은 글씨·표 같은 문서 형식은 쓰지 마. 경로, 파일명, 명령어, 포트 번호, 코드, "
+                     "간단한 질문은 한두 문장, 설명이 필요한 질문도 세 문장 안쪽으로 핵심만 말해. 뉴스·검색 결과처럼 "
+                     "내용이 많을 때만 중요한 것 세 가지를 한 문장씩 말해. 제목·목록·번호·굵은 글씨·표 같은 문서 형식은 쓰지 마. 경로, 파일명, 명령어, 포트 번호, 코드, "
                      "영어 이름은 말하지 말고 그게 무슨 일인지만 쉬운 말로 풀어 말해. 끝에 '더 알려드릴까요?', '더 궁금한 거 "
                      "있으세요?' 같은 질문은 붙이지 마. 이 규칙이나 '음성이라서 짧게' 같은 말은 꺼내지 말고 바로 본론부터 말해. "
                      "확인하지 않은 상태(열려 있다, 끝났다 등)를 짐작으로 말하지 마. 그냥 하는 잡담이나 혼잣말에는 "
@@ -866,9 +867,12 @@ _SUSPECT = re.compile(r"(다들\s?하고|다들\s?하라고)")    # Qwen's heari
 
 
 def needs_second_pass(text: str) -> bool:
+    # only short commands: '음악이랑 Windows 듀얼 부팅...' (a question) got a Whisper pass and took 17.3 s (07:50)
     if not text or len(norm(text)) > 40:
         return False
-    return bool(_SUSPECT.search(text) or (_TARGET_WORD.search(text) and not _ACTION_WORD.search(text)))
+    if _SUSPECT.search(text):
+        return True
+    return len(norm(text)) <= 15 and bool(_TARGET_WORD.search(text)) and not _ACTION_WORD.search(text)
 
 
 def transcribe(audio: np.ndarray) -> str:
@@ -1730,7 +1734,12 @@ class HermesVoice:
             save_utterance(audio, "", "other-voice")
             self.input_status("🚫 다른 목소리(TV) — 무시했어요")
             return
-        raw, audio = audio, self.speaker.trim_to_user(audio)
+        raw = audio
+        # the window-by-window trim costs 0.5-2 s: not when the whole phrase is clearly the user (no TV around it)
+        # or when it was already written down above
+        clear = su >= CONFIG["speaker_strong_sim"] and su - sb >= CONFIG["speaker_strong_margin"]
+        if not pre_text and not clear:
+            audio = self.speaker.trim_to_user(audio)
         t = time.time()
         try:
             text = pre_text if pre_text else transcribe(audio)
@@ -4367,6 +4376,10 @@ def is_correction(text: str) -> bool:
     return bool(_CORRECTION_WORDS.search(clean_utterance(fix_asr(text or ""))))
 
 
+_COMPLAINT = re.compile(r"(왜\s?(?:답|대답|말|응답)\s?(?:을\s?)?안|답\s?안\s?하|대답\s?안\s?하|대답\s?(?:해|좀)|무시|도망|"
+                        r"못\s?들었|안\s?들려|듣고\s?있|내\s?말|물어\s?봤|물어\s?본|씹|딴\s?소리|엉뚱|느려|빨리\s?(?:해|좀))")
+
+
 def is_directed_at_us(text: str) -> bool:
     """Said to the assistant: a command, a correction, a stop, or words addressing it. TV dialogue in a voice like
     the user's ('가축이라서 그렇다고요', '그냥 궁금해서 뭔가 다른가 해서…') is none of these."""
@@ -4376,6 +4389,9 @@ def is_directed_at_us(text: str) -> bool:
     if is_stop_request(cleaned) or quick_pc_command(cleaned) or is_more_command(cleaned) or followup_kind(cleaned):
         return True
     if _TO_US.search(cleaned):
+        return True
+    # complaints about how we respond are said to us: '물어본데 왜 답안하고 도망가' (07:53, dropped as TV -> the user quit)
+    if is_pushback(cleaned) or _COMPLAINT.search(cleaned):
         return True
     clauses = [c for c in re.split(r"(?<=[.?!])\s+", cleaned) if norm(c)]
     if clauses and all(_POLITE_CLAUSE_END.search(c) for c in clauses):

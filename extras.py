@@ -330,6 +330,84 @@ def _archive(lines: list[str], why: str) -> None:
             f.write(f"{l}  ({why} {time.strftime('%Y-%m-%d %H:%M')})\n")
 
 
+# ── 4. instant facts: time, date, weather (no Hermes: a model round trip was 6-14 s for these) ──────────
+_DAYS = "월화수목금토일"
+_T_TIME = re.compile(r"^(?:지금\s?)?(?:몇\s?시(?:\s?몇\s?분)?|시간)\s?(?:이야|야|니|냐|예요|에요|인지|이지|지|인가)?\s?"
+                     r"(?:좀\s?)?(?:알려\s?줘|알려\s?줄래|말해\s?줘)?[?.!\s]*$")
+_T_DATE = re.compile(r"^(?:오늘\s?)?(?:은\s?)?(?:며칠|몇\s?월\s?며칠|날짜|무슨\s?요일|몇\s?일|무슨\s?날)\s?(?:이야|야|니|냐|예요|에요|인지|이지|지)?\s?"
+                     r"(?:좀\s?)?(?:알려\s?줘|말해\s?줘)?[?.!\s]*$")
+_W_ASK = re.compile(r"(날씨|기온|몇\s?도|비\s?(?:와|오|올|온|내리)|눈\s?(?:와|오|올|온)|우산|추워|더워|쌀쌀)")
+_W_NOT = re.compile(r"(이번\s?주|주말|다음\s?주|일주일|주간|월요일|화요일|수요일|목요일|금요일|토요일|일요일|"
+                    r"켜|열어|꺼|닫아|앱|사이트|검색|뉴스|어제)")
+CITIES = {   # name -> (lat, lon); districts the user asks about most come first in the regex below
+    "수영구": (35.1455, 129.1131), "수영": (35.1455, 129.1131), "광안리": (35.1532, 129.1186), "해운대": (35.1631, 129.1636),
+    "서면": (35.1578, 129.0600), "부산진": (35.1628, 129.0532), "동래": (35.2049, 129.0838), "남구": (35.1366, 129.0843),
+    "기장": (35.2446, 129.2222), "사하": (35.1046, 128.9748), "금정": (35.2430, 129.0922), "연제": (35.1762, 129.0799),
+    "사상": (35.1527, 128.9910), "영도": (35.0911, 129.0679), "부산": (35.1796, 129.0756),
+    "서울": (37.5665, 126.9780), "강남": (37.4979, 127.0276), "인천": (37.4563, 126.7052), "대구": (35.8714, 128.6014),
+    "광주": (35.1595, 126.8526), "대전": (36.3504, 127.3845), "울산": (35.5384, 129.3114), "세종": (36.4800, 127.2890),
+    "제주": (33.4996, 126.5312), "서귀포": (33.2541, 126.5600), "수원": (37.2636, 127.0286), "창원": (35.2280, 128.6811),
+    "김해": (35.2285, 128.8894), "양산": (35.3350, 129.0372), "포항": (36.0190, 129.3435), "경주": (35.8562, 129.2247),
+    "전주": (35.8242, 127.1480), "청주": (36.6424, 127.4890), "천안": (36.8151, 127.1139), "춘천": (37.8813, 127.7298),
+    "강릉": (37.7519, 128.8761), "여수": (34.7604, 127.6622), "순천": (34.9506, 127.4872), "목포": (34.8118, 126.3922),
+    "원주": (37.3422, 127.9202), "통영": (34.8544, 128.4331), "거제": (34.8806, 128.6211), "진주": (35.1800, 128.1076),
+    "안동": (36.5684, 128.7294), "속초": (38.2070, 128.5918),
+}
+_CITY_RX = re.compile("(" + "|".join(sorted(CITIES, key=len, reverse=True)) + ")")
+_WMO = {0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림", 45: "안개", 48: "안개", 51: "약한 이슬비", 53: "이슬비",
+        55: "강한 이슬비", 56: "어는 이슬비", 57: "어는 이슬비", 61: "약한 비", 63: "비", 65: "강한 비", 66: "어는 비", 67: "어는 비",
+        71: "약한 눈", 73: "눈", 75: "많은 눈", 77: "싸락눈", 80: "약한 소나기", 81: "소나기", 82: "강한 소나기",
+        85: "눈 소나기", 86: "강한 눈 소나기", 95: "뇌우", 96: "우박을 동반한 뇌우", 99: "우박을 동반한 뇌우"}
+
+
+def info_command(text: str) -> tuple | None:
+    """('time',) | ('date',) | ('weather', place, day 0/1/2) | None."""
+    t = (text or "").strip()
+    if len(_norm(t)) > 30:
+        return None
+    if _T_TIME.match(t):
+        return ("time",)
+    if _T_DATE.match(t):
+        return ("date",)
+    if _W_ASK.search(t) and not _W_NOT.search(t):
+        m = _CITY_RX.search(t)
+        day = 2 if re.search(r"모레", t) else 1 if re.search(r"내일", t) else 0
+        return "weather", (m.group(1) if m else None), day
+    return None
+
+
+def _weather(place: str, day: int, timeout: float = 4.0) -> str | None:
+    import urllib.request
+    lat, lon = CITIES[place]
+    url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+           "&current=temperature_2m,apparent_temperature,weather_code"
+           "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+           "&timezone=Asia%2FSeoul&forecast_days=3")
+    d = None
+    for _ in range(2):                                    # one retry: the service once timed out on the handshake
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "hermes-voice"})
+            d = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+            break
+        except Exception:
+            continue
+    if not d:
+        return None
+    dl = d["daily"]
+    hi, lo = round(dl["temperature_2m_max"][day]), round(dl["temperature_2m_min"][day])
+    pop = dl.get("precipitation_probability_max", [None] * 3)[day]
+    desc = _WMO.get(dl["weather_code"][day], "")
+    rain = f" 비 올 확률은 {pop}퍼센트예요." if pop is not None else ""
+    tip = " 우산 챙기세요." if pop is not None and pop >= 60 else ""
+    if day == 0:
+        cur = d["current"]
+        now = _WMO.get(cur["weather_code"], "")
+        josa = "은" if (ord(place[-1]) - 0xAC00) % 28 else "는"          # 부산은 / 수영구는
+        return (f"{place}{josa} 지금 {now}, {round(cur['temperature_2m'])}도예요. 오늘은 최고 {hi}도, 최저 {lo}도이고"
+                f"{rain}{tip}").replace("이고 비", "이고, 비")
+    return f"{place} {'내일' if day == 1 else '모레'}은 {desc}, 최고 {hi}도, 최저 {lo}도예요.{rain}{tip}"
+
+
 # ── the part that talks ───────────────────────────────────────────────────────────────────────────────
 class Extras:
     """Hooks into the app: handle(text) -> True when it was one of these commands (already answered)."""
@@ -450,13 +528,44 @@ class Extras:
                 time.sleep(6)
 
     def handle(self, text: str) -> bool:
-        for fn in (self._learning, self._media, self._reminder, self._note):
+        for fn in (self._learning, self._info, self._media, self._reminder, self._note):
             try:
                 if fn(text):
                     return True
             except Exception:
                 self.log.exception("extras %s failed for %r", fn.__name__, text)
         return False
+
+    def _info(self, text: str) -> bool:
+        cmd = info_command(text)
+        if not cmd:
+            return False
+        lt = time.localtime()
+        if cmd[0] == "time":
+            h = lt.tm_hour
+            self.app.say(f"지금은 {'오전' if h < 12 else '오후'} {h % 12 or 12}시" + (f" {lt.tm_min}분" if lt.tm_min else "")
+                         + "이에요.")
+        elif cmd[0] == "date":
+            self.app.say(f"오늘은 {lt.tm_mon}월 {lt.tm_mday}일 {_DAYS[lt.tm_wday]}요일이에요.")
+        else:
+            place = cmd[1] or self.app_config("home_city", "수영구")
+            if place not in CITIES:
+                return False
+            t = time.time()
+            line = _weather(place, cmd[2])
+            self.log.info("weather %s day %d (%.1fs): %s", place, cmd[2], time.time() - t, line)
+            if not line:
+                return False                                 # the service is down: let Hermes search it
+            self.app.say(line)
+        self.log.info("instant %s: %s", cmd[0], text)
+        return True
+
+    def app_config(self, key: str, default):
+        try:
+            import hermes_voice
+            return hermes_voice.CONFIG.get(key, default)
+        except Exception:
+            return default
 
     def _media(self, text: str) -> bool:
         cmd = media_command(text)
