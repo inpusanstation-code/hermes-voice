@@ -89,6 +89,7 @@ DEFAULTS = {
     "turn_stall_sec": 120,
     "stall_retry_notice": "헤르메스가 너무 오래 응답이 없어서, 새 대화로 다시 해 볼게요.",
     "stop_ack": "네, 멈출게요.",
+    "oops_ack": "앗, 제가 잘못했나 봐요. 다시 말씀해 주세요.",
     "approval_wait_sec": 30,        # '실행할까요?': wait this long for 응/아니 (15 s ran out while the TV talked)
     # A request that has not started answering after this long moves to the background: the user can talk about
     # other things, the top '작업' panel shows what it is doing, and the answer is announced when it is ready.
@@ -166,6 +167,8 @@ DEFAULTS = {
     "speaker_reply_sim": 0.66,      # a short phrase with a window this close is written down; kept only if it is a reply
     "speaker_strong_sim": 0.74,     # a 'clearly the user' 1.5-s window: this close to them (0.66 before the learned
                                     # user samples lifted every score; saved TV recordings passing: 15 -> 7 of 157)...
+    "speaker_app_sim": 0.88,        # this close to the app's own (echoed) voice...
+    "speaker_app_margin": 0.06,     # ...and this much closer than to the user = our own voice, not an interruption
     "speaker_strong_margin": 0.14,  # ...and this much closer to them than to the TV bank
     "speaker_learn_user_sim": 0.72,     # a request this close to the ENROLLMENT lines...
     "speaker_learn_user_margin": 0.15,  # ...and this far above the TV bank becomes one more user sample
@@ -376,8 +379,10 @@ class SpeakerID:
             self.user = [np.array(e, np.float32) for e in data.get("user", [])]
             self.bg = [np.array(e, np.float32) for e in data.get("bg", [])]
             self.user_auto = [np.array(e, np.float32) for e in data.get("user_auto", [])]
+            self.app = [np.array(e, np.float32) for e in data.get("app", [])]
         except (OSError, ValueError):
             self.user, self.bg, self.user_auto = [], [], []
+            self.app = []
         self.prune_background()
 
     def prune_background(self) -> None:
@@ -452,7 +457,7 @@ class SpeakerID:
         the background bank scores higher (missing their reply ends the conversation).
         strict: we are speaking/thinking, so the phrase could cut us off: a 2-s stretch must be clearly theirs."""
         if self.user and not self.PROFILE.exists():          # deleted from the settings panel
-            self.user, self.bg, self.user_auto = [], [], []
+            self.user, self.bg, self.user_auto, self.app = [], [], [], []
         if not (CONFIG["speaker_id_enabled"] and self.enrolled):
             return True, 0.0, 0.0
         try:
@@ -463,6 +468,9 @@ class SpeakerID:
         if e is None:
             return True, 0.0, 0.0                                # '응' is too short to judge: let it through
         su, sb = self._sim(e, self.ubank), self._sim(e, self.bg)
+        if strict and self.app_like(e, su):
+            log.info("speaker: our own voice (app %.2f, user %.2f) - not the user", self._sim(e, self.app), su)
+            return False, su, sb
         # clearly the user's voice -> yes; otherwise only when closer to the user than to the background.
         # The user profile is ONLY what was read at enrollment: learning 'confident' phrases let TV voices that
         # slipped through once creep into it until they looked like the user (5 -> 19 phrases, TV at 0.95).
@@ -476,7 +484,10 @@ class SpeakerID:
                 # While we play, a stretch of OUR voice scores low on 'background' (TTS isn't in that bank), so
                 # 0.63 vs 0.51 let TV + our filler through as an interruption (03:08:10, best stretch 0.65).
                 # The user's real interruptions reach 0.71-0.73: require a clearly-theirs stretch.
-                best = max(wins, key=lambda s: s[0], default=(0.0, 1.0))
+                wins = self._windows(audio, with_app=True)
+                # a stretch of our own voice is not the user's (19:33 '메모장, 헤르메스' got in on one)
+                wins = [w for w in wins if not (w[2] and w[2] >= w[0] + 0.03)]
+                best = max(wins, key=lambda s: s[0], default=(0.0, 1.0, 0.0))
                 rescued = best[0] >= CONFIG["speaker_window_sim_busy"] and best[0] >= best[1] + 0.08
             else:
                 rescued = self._decide(*best, window=True)
@@ -625,16 +636,39 @@ class SpeakerID:
         margin = CONFIG["speaker_margin"] + (CONFIG["speaker_window_extra"] if window else 0.0)   # a 2-s stretch must win clearly
         return su >= CONFIG["speaker_min_sim"] and su >= sb + margin
 
-    def _windows(self, audio: np.ndarray) -> list[tuple[float, float]]:
-        """(user, background) similarity of 2-s stretches; at most ~12 of them however long the phrase."""
+    def _windows(self, audio: np.ndarray, with_app: bool = False) -> list[tuple]:
+        """(user, background[, app]) similarity of 2-s stretches; at most ~12 of them however long the phrase."""
         win = 2 * ENGINE_RATE
         hop = max(ENGINE_RATE, (len(audio) - win) // 11)
         out = []
         for i in range(0, len(audio) - win + 1, hop):
             e = self.embed(audio[i:i + win])
             if e is not None:
-                out.append((self._sim(e, self.ubank), self._sim(e, self.bg)))
+                row = (self._sim(e, self.ubank), self._sim(e, self.bg))
+                out.append(row + ((self._sim(e, self.app) if len(self.app) >= 2 else 0.0),) if with_app else row)
         return out
+
+    # The app's own voice, heard back through the phone: it scored 0.80-0.81 on the user's bank, as close as the
+    # user (0.82-0.85), and our news reading + TV passed as an interruption (19:33). Its own bank: 0.89-0.92.
+    MAX_APP = 30
+
+    def app_like(self, e: np.ndarray, su: float) -> bool:
+        if len(self.app) < 2:
+            return False
+        sa = self._sim(e, self.app)
+        return sa >= CONFIG["speaker_app_sim"] and sa >= su + CONFIG["speaker_app_margin"]
+
+    def learn_app(self, audio: np.ndarray) -> None:
+        """A phrase that turned out to be our own voice (its words match what we just said): learn how we sound."""
+        try:
+            e = self.embed(audio)
+        except Exception:
+            return
+        if e is None or (self.app and max(float(e @ a) for a in self.app) > 0.98):
+            return
+        self.app = (self.app + [e])[-self.MAX_APP:]
+        self.save()
+        log.info("speaker: learned the app's own voice (%d samples)", len(self.app))
 
     def enroll(self, audio: np.ndarray) -> bool:
         e = self.embed(audio)
@@ -676,7 +710,8 @@ class SpeakerID:
         try:
             self.PROFILE.write_text(json.dumps({"user": [e.round(5).tolist() for e in self.user],
                                                 "user_auto": [e.round(5).tolist() for e in self.user_auto],
-                                                "bg": [e.round(5).tolist() for e in self.bg]}), encoding="utf-8")
+                                                "bg": [e.round(5).tolist() for e in self.bg],
+                                                "app": [e.round(5).tolist() for e in self.app]}), encoding="utf-8")
         except OSError:
             log.exception("speaker profile save failed")
 
@@ -875,7 +910,7 @@ def needs_second_pass(text: str) -> bool:
     return len(norm(text)) <= 15 and bool(_TARGET_WORD.search(text)) and not _ACTION_WORD.search(text)
 
 
-def transcribe(audio: np.ndarray) -> str:
+def transcribe(audio: np.ndarray, second_pass: bool = True) -> str:
     if not ensure_hex_app():
         raise RuntimeError("hex app unavailable")
     with tempfile.TemporaryDirectory(prefix="hermes-voice-") as tmp:
@@ -885,7 +920,7 @@ def transcribe(audio: np.ndarray) -> str:
             w.writeframes(audio.astype(np.int16).tobytes())
         text = fix_asr(_hex_transcribe(path, CONFIG["asr_model"]))
         second = CONFIG.get("asr_model_second")
-        if second and needs_second_pass(text):
+        if second and second_pass and needs_second_pass(text):
             t = time.time()
             try:
                 alt = fix_asr(_hex_transcribe(path, second))
@@ -922,6 +957,15 @@ _ASR_FIXES = [
 # a comma list of three or more vocabulary terms is never something the user said ('헤르메스, 유튜브 켜줘' is).
 _VOCAB = r"(?:메모장|헤르메스|오퍼스|스트라타|큐웬|유튜브)"
 _VOCAB_LIST = re.compile(rf"(?:^|(?<=\s))(?:아,?\s*)?{_VOCAB}(?:\s*,\s*{_VOCAB}){{2,}}\s*[.,]?")
+
+
+def is_vocab_noise(text: str, busy: bool = False) -> bool:
+    """Nothing but hint words: two or more is noise; over the app one is too, unless it is a call ('헤르메스')."""
+    t = text.strip()
+    if not _VOCAB_ONLY.match(t):
+        return False
+    terms = re.findall(_VOCAB, t)
+    return len(terms) >= 2 or (busy and terms != ["헤르메스"])
 
 
 _KEO = re.compile(r"(?<![가-힣])커(?=\s?(달라고|달라|줘|봐|보라고|줄래|라고))")   # '유튜브 좀 커달라고' = 켜달라고
@@ -1742,7 +1786,8 @@ class HermesVoice:
             audio = self.speaker.trim_to_user(audio)
         t = time.time()
         try:
-            text = pre_text if pre_text else transcribe(audio)
+            # no Whisper re-check over the app: it took 39.5 s on TV sound while the news played (19:33)
+            text = pre_text if pre_text else transcribe(audio, second_pass=not (self.barge_ok or seg.get("busy_at_start")))
         except RuntimeError as exc:                      # 'no speech was heard': a noise, not words
             log.info("input: no words in %.1fs (%s)", len(audio) / ENGINE_RATE, exc)
             self.input_status("👂 듣고 있어요")
@@ -1760,6 +1805,7 @@ class HermesVoice:
             start_t - self.last_play_end < self.playback_tail() + 1.0
         if text and near_play and same_as_spoken(text, self.last_spoken):
             log.info("input: our own voice echoed back: %s", text)
+            threading.Thread(target=self.speaker.learn_app, args=(raw,), daemon=True).start()
             self.input_status("🔁 제 목소리가 들어왔어요 — 무시")
             return
         if text and near_play:
@@ -1767,11 +1813,17 @@ class HermesVoice:
             if stripped != text:
                 log.info("removed our own echo: %s -> %s", text, stripped)
             if norm(text) and len(norm(stripped)) <= 1:          # it was all our own voice
+                threading.Thread(target=self.speaker.learn_app, args=(raw,), daemon=True).start()
                 self.input_status("🔁 제 목소리가 들어왔어요 — 무시")
                 return
             text = stripped
         if not norm(text):
             self.input_status("👂 듣고 있어요")
+            return
+        if is_vocab_noise(text, busy=self.barge_ok or bool(seg.get("busy_at_start"))):
+            # the recognizer printed its own hint words on TV sound: '메모장, 헤르메스' cut off the news (19:33)
+            log.info("input: only the recognizer's hint words (noise) - ignored: %s", text)
+            self.input_status("📺 잡음이라서 무시했어요")
             return
         if seg.get("too_long") and len(norm(text)) > 60:
             # The TV kept the phrase open for 30 s. Before dropping it, cut down to the clearly-user windows only:
@@ -1803,6 +1855,14 @@ class HermesVoice:
             self.show("나", clean_utterance(text))               # the chat shows what will actually be sent
             self.input_status("✅ 들었어요")
             self.text_q.put(text)
+            return
+        if is_oops_reaction(text) and not self.awaiting_approval:
+            # '아니아니아니' / '그만그만' while we talk or think: we got something wrong - stop and listen again
+            log.info("input over the app: the user says we got it wrong - stopping to listen: %s", text)
+            self.show("나", clean_utterance(text))
+            self.input_status("🙇 잘못했네요 — 다시 들을게요")
+            self.text_q.put(text)
+            self.barge_in()
             return
         decision = barge_intent(text)
         if decision == "interrupt" and su < CONFIG["speaker_accept_sim"] and not is_directed_at_us(text):
@@ -2182,6 +2242,32 @@ class HermesVoice:
                 sc = strata_command(text)
                 if sc:                                    # '스트라타 켜 줘 / 꺼 줘 / 켜져 있어?': by hand, here
                     self.handle_strata(sc)
+                    continue
+                res = getattr(self, "resume", None)
+                if is_not_called(text) and res and time.time() - res["t"] < 90:
+                    # the TV cut our answer off and the user says so: go back to it instead of leaving (19:33)
+                    log.info("user says the interruption was the TV - resuming %d sentences: %s", len(res["unsaid"]),
+                             text)
+                    self.resume = None
+                    self.cancel_jobs("not called")
+                    self.say("아, 티비 소리였네요. 이어서 말할게요.")
+                    chunk = res["unsaid"][:CONFIG["max_spoken_sentences"]]
+                    self.more = res["unsaid"][CONFIG["max_spoken_sentences"]:]
+                    for s in chunk:
+                        self.say(s)
+                    if self.more:
+                        self.say(CONFIG["more_prompt"])
+                        timeout = CONFIG["question_followup_sec"]
+                    continue
+                if is_oops_reaction(text) and not self.awaiting_approval:
+                    # '아니아니아니', '그게 아니라': own the mistake, don't send it to Hermes, and listen for the fix.
+                    # The next thing the user says is read as the correction of what we got wrong.
+                    log.info("user says we got it wrong - listening for the correction: %s", text)
+                    self.say(CONFIG["oops_ack"])
+                    self.barge_note = ("[음성 앱 메모: 사용자가 방금 앱의 답을 '" + text[:40] + "'라며 끊었다. 직전 요청을 "
+                                       "잘못 알아들었거나(주변 소리를 요청으로 착각했을 수도 있다) 답이 틀렸다는 뜻이다. "
+                                       "직전 답을 되풀이하지 말고 이번 말을 기준으로 다시 이해해서 답해라.]")
+                    timeout = CONFIG["question_followup_sec"]
                     continue
                 if is_not_called(text):                   # '안 불렀다고' / '그건 티비 소리라고': our mistake
                     log.info("user says we were not called: %s", text)
@@ -3067,8 +3153,17 @@ class HermesVoice:
             for w in workers:
                 w.join()
             self.barge_ok = False
-            self.turn_ctx = None
             full = "".join(answer).strip()
+            # cut off mid-answer: keep the rest, so '티비 소리야' can bring it back (19:33 news cut by TV, then left)
+            # kept across the short reply to the misheard line itself ('메모장을 열까요?'), which may also be cut off
+            old = getattr(self, "resume", None)
+            fresh = bool(old) and time.time() - old["t"] < 90
+            if self.interrupt.is_set() and full and self.turn_ctx:
+                n_said = len(self.turn_ctx["said"])
+                parts = [s for s in re.split(r"(?<=[.?!])\s+", drop_plan_talk(speakable(full))) if s.strip()]
+                if n_said and parts[n_said:] and (not fresh or n_said >= 2):
+                    self.resume = {"t": time.time(), "unsaid": parts[n_said:]}
+            self.turn_ctx = None
             # '크롬을 켜드릴게요.' and the turn ends without any tool: an announcement, not an action
             self.promised_only = bool(not self.interrupt.is_set() and not error_reply and voice["tool_calls"] == 0
                                       and ((is_promise(full) and is_action_request(text)) or ends_with_promise(full)))
@@ -4336,6 +4431,25 @@ _NOT_CALLED = re.compile(r"(안\s?불렀|부르지\s?(도\s?)?않았|부르지�
                          r"(티비|tv|텔레비)\s?소리(야|라고|잖아|였|라니까|를\s?왜|에\s?(왜|반응))|"
                          r"(티비|tv|텔레비)(에|소리에)\s?(또\s?|왜\s?)*반응|왜\s?(또\s?)?나(옴|와\b|왔|오냐|오는)|"
                          r"(티비|tv|텔레비)\s?(소리|수리)(를|에|는|도)?\s?(왜\s?|자꾸\s?|또\s?)*(받아들|반응|대답|답하|듣))", re.I)
+
+
+# The user's "you got it wrong" reactions: '그만그만그만', '멈춰멈춰', '아니아니아니', '아냐아냐', '그게 아니라'.
+# Alone (no new content after them) they mean: stop, you misheard or are off track, listen to me again.
+_OOPS_UNIT = (r"그만해?|그만하라고|멈춰(?:봐|라)?|멈추라고|스톱|스탑|아니야?|아냐|아니요|아뇨|아니라고|아니라니까|"
+              r"잠깐만?|잠시만|그게아니라|그게아니고|그거아니야|그거아니라고|그거말고|틀렸어|틀렸다고|야|아|어|으|좀|"
+              r"됐어|아이|아니그게")
+_OOPS = re.compile(rf"(?:{_OOPS_UNIT})+")
+_OOPS_STRONG = re.compile(r"(그게아니|그거아니|그거말고|아니라고|아니라니까|틀렸)")
+
+
+def is_oops_reaction(text: str) -> bool:
+    t = re.sub(r"[^가-힣a-z]", "", (text or "").lower())
+    if not t or not _OOPS.fullmatch(t):
+        return False
+    units = re.findall(rf"(?:{_OOPS_UNIT})", t)
+    core = [u for u in units if u not in ("야", "아", "어", "으", "좀", "아이")]
+    # one '아니' is an answer ('열까요?' - '아니'); two or more, or '그게 아니라', is the reaction
+    return len(core) >= 2 or bool(_OOPS_STRONG.search(t))
 
 
 def is_not_called(text: str) -> bool:
