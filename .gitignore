@@ -18,3 +18,6 @@ samples/*.wav
 reminders.json
 # nightly self-improvement: test-set recordings of the user's voice, backups, history (self_improve.py)
 learned/
+
+# Silero VAD model (downloaded on first run)
+models/

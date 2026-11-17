@@ -171,6 +171,11 @@ class Panel:
         self.row(f, "목소리 구별 기준", self.scale("speaker_accept_sim", 0.6, 0.9, 0.01, "{:.2f}"),
                  "높을수록 엄격 (내 말을 무시하면 내리고, 남의 말에 반응하면 올리기)")
         ttk.Button(f, text="등록된 목소리 지우기", command=self.reset_speaker).pack(anchor="w", pady=4)
+        vad = tk.BooleanVar(value=bool(self.cfg.get("vad_enabled", True)))
+        self.vars["vad_enabled"] = vad
+        ttk.Checkbutton(f, text="말소리만 듣기 (VAD: TV 음악·효과음·웃음소리 무시)", variable=vad).pack(anchor="w", pady=(8, 0))
+        ttk.Label(f, text="사람 말소리가 아닌 큰 소리는 말 시작·끝으로 치지 않아요. TV 속 대사는 위의 목소리 구별이 걸러요",
+                  foreground="#777", font=("Malgun Gothic", 8)).pack(anchor="w", padx=22)
 
     def tab_conversation(self, nb) -> None:
         f = self.tab(nb, "대화")

@@ -99,7 +99,12 @@ DEFAULTS = {
     "background_idle_sec": 150,     # ...or showing no sign of life (text, tool) for this long
     "escalation_offer": ("상위 모델에게 해결을 맡길까요? 맡긴다면 클로드 코드와 오픈코드 중 어디로, "
                          "페이블, 오퍼스, 소네트, 하이쿠 중 어떤 모델로 할지 말해 주세요."),
-    "min_voiced_sec": 0.35,         # utterances with less voiced audio are treated as noise
+    "min_voiced_sec": 0.35,
+    # Silero VAD (speech vs. not speech, CPU): loud non-speech (TV music, effects, laughter, dishes) no longer
+    # opens or holds a phrase. It cannot tell the user from TV dialogue - that is the speaker check's job.
+    "vad_enabled": True,
+    "vad_start_p": 0.5,             # a phrase starts on a loud frame that is also this likely speech
+    "vad_keep_p": 0.3,              # ...and stays open on frames at least this likely (hysteresis)         # utterances with less voiced audio are treated as noise
     # Which model answers the VOICE conversation (Discord etc. keep Hermes' global model). None = Hermes' default
     # (local Strata); else {"provider", "model", "spoken"} sent with each request, e.g. a cloud model via its API.
     "voice_model": None,
@@ -163,12 +168,13 @@ DEFAULTS = {
     "speaker_trim_sim": 0.67,       # 1.5-s stretches at least this close to the enrolled voice are 'the user speaking':
                                     # the phrase is cut to them, and a capture ends once they stop (TV still going)
     "speaker_window_sim_busy": 0.68,  # while we speak/think, a 2-s stretch must be this close to the user
+    "speaker_listen_tv_lead": 0.06,  # ...and the TV bank may score at most this much higher
     "speaker_listen_sim": 0.68,     # while waiting for the user's reply this much is enough (TV reached 0.64-0.67)
     "speaker_reply_sim": 0.66,      # a short phrase with a window this close is written down; kept only if it is a reply
     "speaker_strong_sim": 0.74,     # a 'clearly the user' 1.5-s window: this close to them (0.66 before the learned
                                     # user samples lifted every score; saved TV recordings passing: 15 -> 7 of 157)...
-    "speaker_app_sim": 0.88,        # this close to the app's own (echoed) voice...
-    "speaker_app_margin": 0.06,     # ...and this much closer than to the user = our own voice, not an interruption
+    "speaker_app_sim": 0.90,        # this close to the app's own (echoed) voice...
+    "speaker_app_margin": 0.08,     # (0.06 dropped a news request: app 0.90, user 0.84)     # ...and this much closer than to the user = our own voice, not an interruption
     "speaker_strong_margin": 0.14,  # ...and this much closer to them than to the TV bank
     "speaker_learn_user_sim": 0.72,     # a request this close to the ENROLLMENT lines...
     "speaker_learn_user_margin": 0.15,  # ...and this far above the TV bank becomes one more user sample
@@ -360,6 +366,66 @@ class JobEvent:
         self.kind, self.job, self.payload = kind, job, payload or {}
 
 
+class SileroVAD:
+    """Silero VAD v5 (ONNX, CPU, ~1 ms per 32 ms chunk). Fed the 80-ms frames; returns the highest speech
+    probability among the 512-sample chunks completed by that frame."""
+    PATH = APP_DIR / "models" / "silero_vad.onnx"
+    URL = "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx"
+    CHUNK, CTX = 512, 64
+
+    def __init__(self) -> None:
+        self.sess = None
+        self.p = 0.0
+        try:
+            if not self.PATH.exists():
+                self.PATH.parent.mkdir(exist_ok=True)
+                tmp = self.PATH.with_suffix(".part")
+                urllib.request.urlretrieve(self.URL, tmp)
+                tmp.replace(self.PATH)
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads, opts.inter_op_num_threads = 1, 1
+            self.sess = ort.InferenceSession(str(self.PATH), opts, providers=["CPUExecutionProvider"])
+            log.info("VAD: Silero loaded")
+        except Exception:
+            log.exception("VAD unavailable - loudness only")
+        self.reset()
+
+    def reset(self) -> None:
+        self.state = np.zeros((2, 1, 128), np.float32)
+        self.ctx = np.zeros(self.CTX, np.float32)
+        self.buf = np.zeros(0, np.float32)
+
+    @property
+    def ok(self) -> bool:
+        return self.sess is not None
+
+    def feed(self, frame: np.ndarray) -> float:
+        if self.sess is None:
+            return 1.0
+        self.buf = np.concatenate([self.buf, frame.astype(np.float32) / 32768.0])
+        best = None
+        while len(self.buf) >= self.CHUNK:
+            chunk, self.buf = self.buf[:self.CHUNK], self.buf[self.CHUNK:]
+            x = np.concatenate([self.ctx, chunk])[None, :]
+            self.ctx = chunk[-self.CTX:]
+            out, self.state = self.sess.run(None, {"input": x, "state": self.state, "sr": np.array(16000, np.int64)})
+            p = float(out[0][0])
+            best = p if best is None else max(best, p)
+        if best is not None:
+            self.p = best
+        return self.p
+
+    def prob_of(self, audio: np.ndarray) -> np.ndarray:
+        """Per-chunk speech probabilities of a whole clip (tests / diagnostics)."""
+        self.reset()
+        out = []
+        for i in range(0, len(audio) - FRAME + 1, FRAME):
+            out.append(self.feed(audio[i:i + FRAME]))
+        self.reset()
+        return np.array(out)
+
+
 class SpeakerID:
     """'Is this the enrolled user?' — WeSpeaker ResNet34 embeddings (sherpa-onnx, CPU, ~0.1 s per phrase).
 
@@ -474,7 +540,10 @@ class SpeakerID:
         # clearly the user's voice -> yes; otherwise only when closer to the user than to the background.
         # The user profile is ONLY what was read at enrollment: learning 'confident' phrases let TV voices that
         # slipped through once creep into it until they looked like the user (5 -> 19 phrases, TV at 0.95).
-        ok = self._decide(su, sb) or (lenient and su >= CONFIG["speaker_listen_sim"])
+        # lenient: waiting for the user's reply. With the learned samples TV lines reach 0.70-0.77 here, so the
+        # phrase must also not lean clearly to the TV (20:13-20:24: TV at -0.08..-0.21, the user at -0.04..+0.3)
+        ok = self._decide(su, sb) or (lenient and su >= CONFIG["speaker_listen_sim"]
+                                      and su >= sb - CONFIG["speaker_listen_tv_lead"])
         if not ok and len(audio) >= ENGINE_RATE * 3:
             # The user talking while the TV plays: the whole phrase leans 'background' (0.70 vs 0.88), yet the
             # 2-s stretches where only the user speaks are clearly theirs (0.76 vs 0.65). Any such stretch counts.
@@ -665,6 +734,8 @@ class SpeakerID:
         except Exception:
             return
         if e is None or (self.app and max(float(e @ a) for a in self.app) > 0.98):
+            return
+        if self.bg and self._sim(e, self.bg) >= 0.85:      # the TV was in it (20:25 sample: 0.94 on the TV bank)
             return
         self.app = (self.app + [e])[-self.MAX_APP:]
         self.save()
@@ -1269,6 +1340,8 @@ class HermesVoice:
         self.session_thread: threading.Thread | None = None
         self.capture: dict | None = None          # active listen_once() request
         self.noise_floor = 120.0
+        self.vad = SileroVAD() if CONFIG.get("vad_enabled", True) else None
+        self.vad_p = 1.0
         self.http_resp = None
         self.key = api_key()
         self.features = OpenWakeWordFeatures.from_builtin()
@@ -1472,6 +1545,8 @@ class HermesVoice:
         """frame: denoised (levels, wake word); asr: what gets recorded for ASR / speaker ID."""
         asr = frame if asr is None else asr
         rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
+        vad = self.vad
+        self.vad_p = vad.feed(asr) if vad is not None and vad.ok and CONFIG.get("vad_enabled", True) else 1.0
         now = time.time()
         # ~6 s of history = pre-roll for interruptions and for replies that began before listening did
         self.ring, self.ring_meta = (self.ring + [asr])[-RING_FRAMES:], (self.ring_meta + [(now, rms)])[-RING_FRAMES:]
@@ -1625,6 +1700,7 @@ class HermesVoice:
                     self.barge_in()
             elif decision == "stop":
                 self.show("나", text)
+                self.stopped_by_user()
                 self.barge_in()                      # go quiet and keep listening (no new request)
         except Exception:
             log.exception("barge-in judgement failed")
@@ -1656,7 +1732,10 @@ class HermesVoice:
             cap["waited"] += sec
             # input channel: while we play, our own residual echo must not open a phrase
             start_thr = max(threshold, _echo * CONFIG["duplex_echo_margin"]) if duplex else threshold
-            if rms >= start_thr:
+            if rms >= start_thr and self.vad_p < CONFIG["vad_start_p"]:      # loud but not speech: diagnostics
+                self.vad_blocked = getattr(self, "vad_blocked", 0.0) + sec
+                self.vad_blocked_p = max(getattr(self, "vad_blocked_p", 0.0), self.vad_p)
+            if rms >= start_thr and self.vad_p >= CONFIG["vad_start_p"]:     # loud AND speech
                 cap["started"], cap["silence"] = True, 0.0
                 cap.setdefault("start_t", time.time())
                 cap["frames"] = list(self.ring[-12:])               # ~1 s pre-roll from the ring
@@ -1673,7 +1752,7 @@ class HermesVoice:
             sustain = max(sustain, _echo * CONFIG["barge_echo_margin"])
         elif duplex:
             sustain = max(sustain, _echo * CONFIG["duplex_echo_margin"])
-        if rms >= sustain:
+        if rms >= sustain and self.vad_p >= CONFIG["vad_keep_p"]:   # TV music alone no longer holds it open
             cap["silence"] = 0.0
             cap["voiced"] = cap.get("voiced", 0.0) + sec
             if cap.get("barge") and cap["voiced"] >= CONFIG["barge_hold_sec"] and not self.hold.is_set():
@@ -1861,6 +1940,7 @@ class HermesVoice:
             log.info("input over the app: the user says we got it wrong - stopping to listen: %s", text)
             self.show("나", clean_utterance(text))
             self.input_status("🙇 잘못했네요 — 다시 들을게요")
+            self.resume, self.resume_ok = None, False
             self.text_q.put(text)
             self.barge_in()
             return
@@ -1885,6 +1965,7 @@ class HermesVoice:
         self.show("나", clean_utterance(text))
         if decision == "stop":
             self.input_status("✋ 멈췄어요")
+            self.stopped_by_user()
             self.barge_in()
             return
         ctx = self.turn_ctx                              # a question / correction: stop and answer that
@@ -1910,6 +1991,7 @@ class HermesVoice:
                 + "이번 말이 정정·추가 조건이면 반영해서 다시 답하고, 새 질문이면 그것에 답해라. "
                   "이미 말한 내용은 반복하지 마라.]")
         self.input_status("↪ 끼어들기 — 이 말에 답할게요")
+        self.resume_ok = True                            # if this turns out to be the TV, the cut answer comes back
         self.text_q.put(text)
         self.barge_in()
 
@@ -1930,6 +2012,7 @@ class HermesVoice:
             self.input_status("👂 듣고 있어요")
         deadline = time.time() + timeout
         hard_stop = deadline + 30
+        self.vad_blocked, self.vad_blocked_p = 0.0, 0.0
         while True:
             try:
                 return self.text_q.get(timeout=0.1)
@@ -1949,8 +2032,9 @@ class HermesVoice:
                 self.input_status("⏳ 작업 진행 중 — 그동안 말씀하셔도 돼요")
                 continue
             if now > deadline:
-                log.info("no phrase heard in %.0fs (noise floor %.0f, speech threshold %.0f)",
-                         timeout, self.noise_floor, self.speech_threshold())
+                log.info("no phrase heard in %.0fs (noise floor %.0f, speech threshold %.0f; loud but not speech "
+                         "by VAD %.1fs, best %.2f)", timeout, self.noise_floor, self.speech_threshold(),
+                         getattr(self, "vad_blocked", 0.0), getattr(self, "vad_blocked_p", 0.0))
                 return None
 
     def playback_tail(self) -> float:
@@ -2142,6 +2226,15 @@ class HermesVoice:
             log.info("hotkey: stop listening")
             self.interrupt.set()
 
+    def stopped_by_user(self) -> None:
+        """'그만': the answer is not wanted. Never bring it back, and tell Hermes so with the next message -
+        20:20 '됐어 됐어. 말해.' after '그만 그만' made Hermes read the whole news briefing again from the start."""
+        self.resume, self.resume_ok = None, False
+        ctx = self.turn_ctx
+        req = f"'{ctx['request'][:120]}'" if ctx else "직전 요청"
+        self.barge_note = (f"[음성 앱 메모: 사용자가 {req}에 대한 답을 '그만'이라며 중간에 멈췄다. 그 답을 처음부터 "
+                           "다시 하거나 이어서 하지 마라. 이번 말에만 답해라.]")
+
     def barge_in(self) -> None:
         self.interrupt.set()
         resp = self.http_resp
@@ -2287,6 +2380,7 @@ class HermesVoice:
                     continue
                 if is_stop_request(text):                 # '그만해 때려쳐': stop here, never a request to Hermes
                     log.info("stop by voice (not sent to Hermes): %s", text)
+                    self.resume = None                        # a stopped answer never comes back
                     self.say(CONFIG["stop_ack"])
                     continue
                 follow = followup_kind(text)
@@ -3158,7 +3252,8 @@ class HermesVoice:
             # kept across the short reply to the misheard line itself ('메모장을 열까요?'), which may also be cut off
             old = getattr(self, "resume", None)
             fresh = bool(old) and time.time() - old["t"] < 90
-            if self.interrupt.is_set() and full and self.turn_ctx:
+            resumable, self.resume_ok = getattr(self, "resume_ok", False), False
+            if resumable and self.interrupt.is_set() and full and self.turn_ctx:
                 n_said = len(self.turn_ctx["said"])
                 parts = [s for s in re.split(r"(?<=[.?!])\s+", drop_plan_talk(speakable(full))) if s.strip()]
                 if n_said and parts[n_said:] and (not fresh or n_said >= 2):
@@ -3941,8 +4036,12 @@ _END_FILLER = {"아", "야", "이제", "그냥", "좀", "제발", "헤르메스"
 
 _PROMISE = re.compile(r"(켜|열어|실행|찾아|틀어|검색|확인|띄워|재생|보여|알아|바꿔|설정|정리|만들어|보내)"
                       r"\s?(드릴게요|줄게요|볼게요|드리겠|보겠|할게요|하겠습니다|드릴께요|줄께요|볼께요)")
+# 21:30 '오늘 주요 뉴스 좀 읽어보라니까' (and even '뉴스 읽어줘', '뉴스 들려줘') was dropped as 'not a request': the verbs
+# 읽다/들려주다/말하다 were missing, and no general '…줘 / …봐 / …보라니까' ending was accepted.
 _ACTION_REQ = re.compile(r"(켜|열어|실행|찾아|틀어|검색|확인|띄워|재생|보여|알아봐|알려|바꿔|설정|정리|만들어|보내|꺼|닫아|"
-                         r"줄여|높여|올려|내려|해\s?줘|해\s?봐|할\s?수\s?있)")
+                         r"줄여|높여|올려|내려|해\s?줘|해\s?봐|할\s?수\s?있|읽어|들려|말해|브리핑|요약|설명|추천|번역|계산|"
+                         r"적어|기억해|"
+                         r"(?:줘|줄래|봐|보라니까|보라고|봐봐|달라니까|달라고|하라니까|하라고)요?\s*[.?!~]*\s*$)")
 
 
 def is_promise(answer: str) -> bool:
