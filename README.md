@@ -174,6 +174,8 @@ bash linux/install.sh
     TV·배경 소리), `learned/`, `~/.cache/speaker-id`(모델)를 윈도우 설치본에 링크. 이게 없으면 리눅스에서는 화자 확인이 꺼져
     TV 소리에 그대로 답함
   - new-model 스크립트용 리눅스 파이썬: `~/.local/share/new-model-venv` (윈도우 `.venv`는 리눅스에서 못 씀)
+  - LoRA 학습용 파이썬: `~/.local/share/unsloth-venv` (윈도우 Unsloth Studio와 같은 판). 학습은
+    `sh <new-model>/conductor_train/train_linux.sh …` — 그동안 9B 서버와 음성 앱을 끄고 끝나면 다시 켬
 
 ### Omarchy (Arch + Hyprland)
 `bash linux/install.sh`가 Omarchy를 알아보고 알아서 맞춰 준다 (`linux/omarchy_setup.sh`, 다시 실행해도 안전).
