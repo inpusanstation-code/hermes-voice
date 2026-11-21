@@ -1,0 +1,12 @@
+[Unit]
+Description=Strata 35B (Qwen3.6-35B-A3B, :8080) - the Windows model file used in place; started by linux/strata_ctl.sh
+After=default.target
+
+[Service]
+# Not enabled at login: it needs the whole GPU, so strata_ctl.sh stops the 9B (conductor-9b) first and starts it
+# again afterwards. Config: ~/Applications/strata/strata-qwen36-linux.json (made by linux/strata_setup.sh).
+WorkingDirectory=%h/Applications/strata/control
+ExecStartPre=/usr/bin/sh -c 'until mountpoint -q /mnt/windows; do sleep 1; done'
+ExecStart=%h/Applications/strata/control/python/bin/python3 serve/server.py --engine strata --config %h/Applications/strata/strata-qwen36-linux.json --port 8080
+Restart=no
+TimeoutStopSec=30

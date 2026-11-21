@@ -162,7 +162,11 @@ bash linux/install.sh
 - `wake_model`: Hermes가 `~/.hermes`가 아닌 곳에 있을 때 `hey_hermes.tflite` 경로
 - `strata_control_cmd`: 예 `["/path/strata_ctl.sh"]` — 마지막 인자로 `on|off|status|auto`를 받고, 상태면 `running=yes`를 출력하는 스크립트
 - 깨우기 단어 모델(`hey_hermes.tflite`)을 못 찾으면 깨우기 단어만 꺼지고 F8 / Enter / `--toggle`로는 쓸 수 있음
-- Strata 켜고 끄기(`Strata_Control.ps1`)는 윈도우 전용 — 리눅스에서는 `strata_control_cmd`를 주지 않으면 그 명령만 안 됨
+- **Strata(35B)도 리눅스에서 (2026-11-22):** `bash linux/strata_setup.sh` — 공식 배포에서 리눅스용 Strata Control·CUDA 13 엔진만
+  받고(약 675MB, SHA-256 확인) **모델은 윈도우에 받아 둔 `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`(22.8GB)를 그대로 씀**. 포트 8080(윈도우와 같음),
+  문맥 49152(음성 인식이 GPU 1.2GB를 써서 윈도우의 53248은 안 들어감). 켜고 끄기: `bash linux/strata_ctl.sh on|off|status` —
+  35B와 9B는 12GB에 같이 못 올라가서 켤 때 9B를 끄고 끌 때 다시 켬. `config.json`의 `strata_control_cmd`에 이 스크립트를 넣으면
+  "스트라타 켜 줘/꺼 줘/켜져 있어?"도 됨. new-model의 선생(35B) 스크립트가 쓰는 주소도 같음. 켜는 데 약 1분, 답 쓰기 초당 약 35토큰
 - `live_test.py`, `degenerate_check.py`, `close_check.py`, `approval_check.py` 같은 윈도우 실기 점검 스크립트는 윈도우용 그대로
 
 - **로컬 지휘자 9B · Ollama (윈도우와 공유)**: `bash linux/conductor_setup.sh` — llama.cpp b11370(윈도우와 같은 빌드)을 CUDA로 빌드하고
