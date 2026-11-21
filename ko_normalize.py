@@ -56,7 +56,7 @@ def native(n: int) -> str:
 def decimal(text: str) -> str:
     """'3.14' -> 삼 점 일사 (digits after the point are read one by one)."""
     whole, _, frac = text.partition(".")
-    return sino(int(whole or 0)) + " 점 " + "".join(_SINO[int(d)] for d in frac)
+    return sino(int(whole.replace(",", "") or 0)) + " 점 " + "".join(_SINO[int(d)] for d in frac)
 
 
 def digits(text: str) -> str:
@@ -66,6 +66,9 @@ def digits(text: str) -> str:
 # counters that take native numbers (한 개, 두 명, 세 시간 …)
 _NATIVE_COUNTERS = ("개", "명", "마리", "살", "시간", "시", "잔", "권", "대", "가지", "번째", "번", "군데",
                     "곳", "벌", "켤레", "송이", "그루", "장", "줄", "통", "달", "척", "채", "알", "판", "쪽")
+# words that only START like a native counter take Sino numbers: 97달러 = 구십칠 달러 (not 아흔일곱, 20:23),
+# 3개월 = 삼 개월, 2대비, 5장기 …
+_NOT_NATIVE = ("달러", "개월", "시즌", "시리즈", "대비", "대로", "장기", "장중", "시장", "번지", "명령", "통화", "판매", "쪽지")
 _MONTH = {6: "유월", 10: "시월"}
 
 # units written after a number (longest first); value = reading
@@ -146,7 +149,7 @@ def _counted(m: re.Match) -> str:
         return _MONTH.get(n, sino(n) + "월") + counter[1:]
     if n == 1 and counter.startswith("번째"):
         return "첫 " + counter
-    if counter.startswith(_NATIVE_COUNTERS) and 0 < n < 100 and not counter.startswith(("시즌", "시리즈")):
+    if counter.startswith(_NATIVE_COUNTERS) and 0 < n < 100 and not counter.startswith(_NOT_NATIVE):
         return native(n) + " " + counter
     return sino(n) + " " + counter
 
@@ -210,11 +213,11 @@ _RULES = [
      lambda m: "영하 " + (decimal(m.group(1)) if "." in m.group(1) else sino(int(m.group(1)))) + " 도"),
     (re.compile(r"(?<![\w.])-(?=\d)"), lambda m: "마이너스 "),
     # currency prefix $20
-    (re.compile(r"([$₩€¥£])\s?(" + _NUM + r"(?:\.\d+)?)"), _currency),
+    (re.compile(r"([$₩€¥£])\s?((?:" + _NUM + r")(?:\.\d+)?)"), _currency),
     # number + unit (18GB, 23%, 3.5GHz)
-    (re.compile(r"(" + _NUM + r"(?:\.\d+)?)(\s?)(" + _UNIT_RE + r")(?![A-Za-z])"), _unit),
+    (re.compile(r"((?:" + _NUM + r")(?:\.\d+)?)(\s?)(" + _UNIT_RE + r")(?![A-Za-z])"), _unit),
     # number + Hangul counter (3개, 2026년, 6월, 18기가)
-    (re.compile(r"(" + _NUM + r"(?:\.\d+)?)(\s?)([가-힣]+)"), _counted),
+    (re.compile(r"((?:" + _NUM + r")(?:\.\d+)?)(\s?)([가-힣]+)"), _counted),
     # remaining numbers
     (re.compile(r"(?:" + _NUM + r")(?:\.\d+)?"), _bare),
     # english words / acronyms

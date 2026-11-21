@@ -296,7 +296,29 @@ def whisper_size(model: str, cfg: dict) -> str:
     the 'big model' second pass linux_asr_model_second."""
     if model == cfg.get("asr_model_second") or model in _HEX_TO_WHISPER:
         return cfg.get("linux_asr_model_second") or _HEX_TO_WHISPER.get(model, "large-v3-turbo")
-    return cfg.get("linux_asr_model") or "small"
+    # on the GPU the big model takes ~0.25 s, and the small one heard '미국 증시 브리핑 좀 해줘봐' as '응급증 시 브리핑 좀
+    # 해줘봐 낭렬치' (20:20, answered as some other briefing for 216 s): first pass = the big model there
+    return cfg.get("linux_asr_model") or ("large-v3-turbo" if asr_on_gpu(cfg) else "small")
+
+
+_GPU_OK: list[bool] = []
+
+
+def asr_on_gpu(cfg: dict) -> bool:
+    if IS_WIN or (cfg.get("linux_asr_device") or "auto") == "cpu":
+        return False
+    if not _GPU_OK:
+        try:
+            import ctranslate2
+            _GPU_OK.append(ctranslate2.get_cuda_device_count() > 0)
+        except Exception:  # noqa: BLE001
+            _GPU_OK.append(False)
+    return _GPU_OK[0]
+
+
+def asr_second_pass_differs(first: str, second: str, cfg: dict) -> bool:
+    """Linux: the second pass is only worth it when it is a different (bigger) model than the first."""
+    return IS_WIN or whisper_size(first, cfg) != whisper_size(second, cfg)
 
 
 def _load_16k(path: str):

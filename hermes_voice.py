@@ -1031,7 +1031,8 @@ def transcribe(audio: np.ndarray, second_pass: bool = True) -> str:
             w.writeframes(audio.astype(np.int16).tobytes())
         text = fix_asr(_hex_transcribe(path, CONFIG["asr_model"]))
         second = CONFIG.get("asr_model_second")
-        if second and second_pass and needs_second_pass(text):
+        if second and second_pass and needs_second_pass(text) and \
+                pc.asr_second_pass_differs(CONFIG["asr_model"], second, CONFIG):
             t = time.time()
             try:
                 alt = fix_asr(_hex_transcribe(path, second))
@@ -1059,6 +1060,7 @@ _ASR_FIXES = [
     (re.compile(r"뭐가인지"), "뭐가 있는지"),                          # '게임 뭐가 있는지' heard as '뭐가인지' (05:31)
     # 19:56-19:57 '미증시' heard as '위증시' / '미정시' and briefed as the Korean market (KOSPI)
     (re.compile(r"(?<![가-힣])(위|미|비|이)\s?(증시|정시|쯩시|증세)(?=\s|$|[.,?!]|소식|브리핑|뉴스|어때|좀)"), "미국 증시"),
+    (re.compile(r"(?<![가-힣])(응급|은급|음급|운급|윽급|으급|믹|미국)\s?증\s?시(?=\s|$|[.,?!]|소식|브리핑|뉴스|어때|좀)"), "미국 증시"),
     (re.compile(r"미\s?증권"), "미국 증권"),
     (re.compile(r"(?<![가-힣])미장(?=\s|$|[.,?!]|소식|브리핑|어때)"), "미국 증시"),
     (re.compile(r"(티비|TV|tv|텔레비)\s?수리"), r"\1 소리"),            # 'TV 소리를 왜 받아들이냐' heard as 'TV 수리' (04:32)
@@ -2084,6 +2086,18 @@ class HermesVoice:
         ctx = self.turn_ctx                              # a question / correction: stop and answer that
         if is_not_called(text):                          # '안 불렀다고': stop what we're doing, the loop ends it
             self.input_status("🙇 잘못 들었네요 — 들어갈게요")
+            self.text_q.put(text)
+            self.barge_in()
+            return
+        if ctx and not ctx["said"] and not self.awaiting_approval and is_restatement(ctx["request"], text):
+            # 20:20 '응급증 시 브리핑 좀 해줘봐' (misheard) then '미국 증시 브리핑을 하니까': the same request said again,
+            # not a new one. The misheard one went to the background, ran 216 s and read a KOSPI briefing afterwards.
+            log.info("input over the app: the last request said again - replacing it: %s -> %s",
+                     ctx["request"][:60], text[:60])
+            self.cancel_jobs("restated")
+            self.barge_note = (f"[음성 앱 메모: 직전 요청 '{ctx['request'][:120]}'은 잘못 알아들은 것이다. 그 내용은 버리고 "
+                               "이번 말만 기준으로 답해라.]")
+            self.input_status("↪ 다시 말씀하신 걸로 할게요")
             self.text_q.put(text)
             self.barge_in()
             return
@@ -4693,6 +4707,32 @@ def is_oops_reaction(text: str) -> bool:
     core = [u for u in units if u not in ("야", "아", "어", "으", "좀", "아이")]
     # one '아니' is an answer ('열까요?' - '아니'); two or more, or '그게 아니라', is the reaction
     return len(core) >= 2 or bool(_OOPS_STRONG.search(t))
+
+
+_RESTATE_STOP = {"좀", "줘", "해줘", "해줘봐", "해", "봐", "하라니까", "하라고", "하니까", "라니까", "이거", "그거", "지금",
+                 "빨리", "제발", "다시", "그러니까", "아니", "아니라", "내가", "말이야", "말한", "거", "것"}
+_INSIST = re.compile(r"(하라니까|하라고|라니까|했잖아|말했잖아|하니까$|하니까\.?$)")
+
+
+def is_restatement(prev: str, new: str) -> bool:
+    """The user says the same request again because we got it wrong or took too long: '응급증 시 브리핑 좀 해줘봐'
+    -> '미국 증시 브리핑을 하니까'. Shares a content word (2+ syllables, not a filler) or reads mostly the same."""
+    import difflib
+    a, b = clean_utterance(fix_asr(prev or "")), clean_utterance(fix_asr(new or ""))
+    if not norm(a) or not norm(b):
+        return False
+
+    def words(t: str) -> set[str]:
+        out = set()
+        for w in re.findall(r"[가-힣A-Za-z0-9]+", t):
+            w = re.sub(r"(을|를|이|가|은|는|도|에|에서|으로|로|의|좀)$", "", w)
+            if len(w) >= 2 and w not in _RESTATE_STOP:
+                out.add(w.lower())
+        return out
+
+    common = words(a) & words(b)
+    ratio = difflib.SequenceMatcher(None, norm(a), norm(b)).ratio()
+    return bool(common) and (ratio >= 0.35 or bool(_INSIST.search(b)) or len(common) >= 2) or ratio >= 0.6
 
 
 def is_not_called(text: str) -> bool:
