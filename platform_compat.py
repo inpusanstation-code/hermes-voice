@@ -559,6 +559,18 @@ def ui_font() -> str:
     return _FONT[0]
 
 
+def no_focus(win) -> None:
+    """Bubbles must stay on top without taking the keyboard from the window the user is in. Hyprland gives focus to
+    an XWayland override-redirect window when it is shown, unless its _NET_WM_WINDOW_TYPE is one that never wants
+    focus: mark it a notification (measured: shown 3x over a terminal, focus moved 3/3 before, 0/3 after)."""
+    if IS_WIN:
+        return
+    try:
+        win.attributes("-type", "notification")
+    except Exception:  # noqa: BLE001 - non-X11 Tk
+        pass
+
+
 def apply_tk_scale(root, cfg: dict | None = None) -> float:
     s = ui_scale(cfg)
     if s != 1.0:

@@ -5172,6 +5172,7 @@ class Bubble:
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
             win.attributes("-topmost", True, "-alpha", 0.97)
+            pc.no_focus(win)                             # on top, but never takes focus from the user's window
             win.configure(bg=self.BG[key])
             head = tk.Label(win, text=title, font=(self.FONT, 11, "bold"), fg="white", bg=self.BG[key],
                             anchor="w")
@@ -5199,6 +5200,7 @@ class Bubble:
         jwin = tk.Toplevel(self.root)
         jwin.overrideredirect(True)
         jwin.attributes("-topmost", True, "-alpha", 0.97)
+        pc.no_focus(jwin)
         jwin.configure(bg=self.JOB_BG)
         jhead = tk.Label(jwin, text="⏳ 진행 중인 작업", font=(self.FONT, 10, "bold"), fg="#e8e2ff",
                          bg=self.JOB_BG, anchor="w")
