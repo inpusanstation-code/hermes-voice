@@ -1546,6 +1546,23 @@ class HermesVoice:
             pass
 
     def audio_loop(self) -> None:
+        # Started at login the sound server may not be up yet ("host API not found"): retry instead of
+        # losing the mic for the whole session. PortAudio is re-initialized so it sees the new devices.
+        delay = 1.0
+        while True:
+            try:
+                return self._audio_stream()
+            except sd.PortAudioError as e:
+                log.warning("mic open failed (%s); retrying in %.0f s", e, delay)
+                time.sleep(delay)
+                delay = min(delay * 2, 10.0)
+                try:
+                    sd._terminate()
+                    sd._initialize()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _audio_stream(self) -> None:
         dev = sd.query_devices(kind="input")
         rate = int(dev["default_samplerate"])
         block = round(FRAME * rate / ENGINE_RATE)

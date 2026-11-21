@@ -132,7 +132,11 @@ bash linux/install.sh
   `hermes_voice.py --toggle`도 되지만 앱 전체를 불러오느라 ~0.5초)
 - **화면 없이 (SSH·서버)**: 자동으로 헤드리스 모드 — 트레이·말풍선 없이 대화 내용이 터미널에 찍히고, **Enter = F8**.
   `--headless`로 강제할 수도 있음
-- 마이크는 시스템 기본 입력 장치 (폰 마이크를 쓰려면 PipeWire/PulseAudio에서 기본 입력으로 지정)
+- 마이크는 시스템 기본 입력 장치 (폰 마이크를 쓰려면 PipeWire/PulseAudio에서 기본 입력으로 지정). 로그인 직후 소리 서버가
+  아직 안 떠서 마이크를 못 열면 최대 10초 간격으로 다시 시도함
+- **휴대폰 마이크**: 윈도우의 VB-Cable 대신 Five Ways 수신기(`~/Applications/five-ways/mic_receiver.py --bar`, 사용자 서비스
+  `fiveways-mic.service`)가 휴대폰 소리를 PipeWire 가상 마이크 '휴대폰 마이크'(`fiveways_phone_mic`)로 넣고, 그게 기본 입력.
+  자세한 건 five-ways README › 실행 (Linux) › 참고
 - 처음 실행할 때 Whisper·Supertonic·Silero 모델을 내려받음 (Hugging Face·GitHub 접속 필요)
 
 **`config.json`의 리눅스 전용 설정 (선택)**
@@ -165,7 +169,8 @@ bash linux/install.sh
   Omarchy 웹앱(크로미움 `--app` 창, 예: YouTube)도 브라우저 창으로 인식
 - **Omarchy 앱 이름**: "터미널" → `xdg-terminal-exec`, "작업관리자" → btop, "설정" → Omarchy 메뉴, "스크린샷/캡처도구" →
   `omarchy-capture-screenshot`, "메모장" → 텍스트 편집기가 없으면 `omarchy-launch-editor`
-- **마이크**: Omarchy 오디오 설정(wiremix)에서 기본 입력을 고르면 그걸 씀
+- **마이크**: Omarchy 오디오 설정(wiremix)에서 기본 입력을 고르면 그걸 씀. 휴대폰 마이크는 바 위젯 `dan.phonemic`
+  (`~/.config/omarchy/plugins/dan.phonemic`, 휴대폰 아이콘 — 받는 중이면 빨간 마이크): 클릭하면 상태·입력 레벨·소리 크기·끊기. 휴대폰은 연결 번호 없이 바로 붙음
 - **윈도우와 듀얼부팅 (Hermes 스킬·메모리 공유)**: `~/Hermes_Workspace`가 있으면(윈도우와 같이 쓰는 폴더) 그걸 작업 폴더로 씀.
   스킬·메모리는 두 OS가 같이 읽으므로 윈도우 명령은 그대로 두고 리눅스 명령을 옆에 적음 —
   `pc_helper.ps1` → `python3 ~/Hermes_Workspace/pc_helper_linux.py` (같은 인자), `ask_guide.ps1` → `ask_guide_linux.py`
