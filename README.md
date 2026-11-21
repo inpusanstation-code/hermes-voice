@@ -98,6 +98,10 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 - **첫 칸 = 로컬 지휘자 9B** (`conductor-9b`: Qwen3.5-9B + 직접 학습한 LoRA, llama-server 포트 8082, 프로젝트는 `new-model`).
   그 칸에만 행동 메모(`note_file` = `conductor_train/coach_live.md`)를 붙이고, PC 문제로 들리는 요청에는 지금 있는 PC 가이드 목록을
   붙여 가이드부터 열게 함(`"guides": true`, `guide_hint`). "됐어"라고 하면 받은 가이드를 앱이 `guide_server.py --result`로 스킬에 저장
+- **프롬프트 캐시 (2026-11-22):** 고정 규칙(음성 답변 규칙, 넘기기 규칙, 칸의 행동 메모)은 **시스템 메시지**로 보낸다. Hermes가
+  호출마다 붙이기만 하고 기록에는 안 남겨서 앞부분이 늘 같다 → 9B가 이어지는 대화에서 1~2천 토큰만 다시 읽음(전에는 5천~1만 7천,
+  5~15초). 사용자 말에는 그때그때 바뀌는 메모와 시각만. 같이 바꾼 것: Hermes `config.yaml`의 `web.extract_char_limit: 6000`,
+  `serve_conductor.py`의 `--checkpoint-min-step 1024`. 증시·뉴스 브리핑 58~135초 → 약 18초. 점검: `hermes_e2e.py "질문" --sid=<같은 값>`
 - **음성:** 앱이 직접 처리 (`voice_model_ladder`, 설정 패널 › 대화). 하이쿠가 `[STEP_UP]`이라고 넘기거나, 실패하거나, 사용자가 "아니 그게 아니라/다시 해" 하면 같은 요청을 한 단계 위 모델이 각자의 대화에서 처리.
 - **디스코드·CLI·cron (Hermes 쪽):** Hermes 기본 모델을 하이쿠 5.5로 두고, `SOUL.md`의 규칙에 따라 어려운 일은 `hermes_scripts/step_up.py`(Hermes `scripts/`에 둠)로 소네트 → 오퍼스에게 넘김. Hermes 기본 모델이 Claude가 아니면 스크립트는 쓰지 않음.
 

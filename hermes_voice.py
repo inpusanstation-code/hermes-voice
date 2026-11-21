@@ -1413,6 +1413,7 @@ class HermesVoice:
         self.last_request = ""          # the user's previous request (carried into a fresh conversation)
         # step-up (Haiku -> Sonnet -> Opus): which model this turn uses, and what the last answer needed
         self.model_override: dict | None = None
+        self.rung_system = ""           # the current rung's fixed rules: sent as a system message, never stored
         self.can_step_up = False
         self.step_up_requested = False
         self.turn_failed = False
@@ -3071,8 +3072,10 @@ class HermesVoice:
                 note = (note + " " + f"[음성 앱 메모: 이 요청은 더 가벼운 모델이 {reason}. 지금까지 대화의 마지막 요청은 "
                                      f"'{self.last_request[:150]}', 그 답은 '{self.last_answer[:200]}'였다. 네가 끝까지 "
                                      "처리해라.]").strip()
-            if not top:
-                note = (note + " " + CONFIG["step_up_rule"]).strip()
+            # Fixed per-rung rules go in the system message (Hermes layers it on its own prompt at call time and
+            # never stores it). In the user turn they were saved into the history on every turn: 4-5 KB per turn
+            # that filled the 9B's 32k context and forced a 2-minute compaction (2026-11-21 20:20-20:43).
+            fixed = [] if top else [CONFIG["step_up_rule"]]
             if us_market_request(request):
                 note = (note + " " + CONFIG["market_hint"].format(cmd=market_cmd())).strip()
                 log.info("market hint added for: %s", request[:60])
@@ -3086,16 +3089,16 @@ class HermesVoice:
                 log.info("guide hint added for: %s", request[:60])
             if m.get("note_file"):               # a rung's own behaviour note (the local 9B conductor's coach note)
                 try:
-                    note = (note + "\n" + pc.shared_path(m["note_file"]).read_text(encoding="utf-8")).strip()
+                    fixed.append(pc.shared_path(m["note_file"]).read_text(encoding="utf-8").strip())
                 except OSError as e:
                     log.warning("rung note %s not read: %s", m["note_file"], e)
-            self.turn_note = note
+            self.turn_note, self.rung_system = note, "\n\n".join(fixed)
             sid = session_id if tier == 0 else f"{session_id}-{m.get('tag') or tier}"
             log.info("model tier %d (%s) for: %s", tier, m["model"], request[:80])
             try:
                 answer = self.run_turn(request, sid)
             finally:
-                self.model_override, self.can_step_up = None, False
+                self.model_override, self.can_step_up, self.rung_system = None, False, ""
             stepped = self.step_up_requested or self.turn_failed
             if stepped and not top and not self.interrupt.is_set() and not self.detached:
                 reason = "어렵다고 넘겼다" if self.step_up_requested else "처리하다 실패했다"
@@ -3496,12 +3499,15 @@ class HermesVoice:
         now = time.localtime()
         clock = time.strftime(f"%Y-%m-%d ({days[now.tm_wday]}) %H:%M", now)
         content = f"{text}\n\n{note}" if note else text
+        # Everything fixed lives in the system message: Hermes adds it to its own prompt on each call without
+        # storing it, so the history only grows by what was actually said and the cached prefix stays the same
+        system = "\n\n".join(x for x in (CONFIG["system_prompt"], CONFIG["spoken_style"],
+                                           CONFIG["tidy_line_rule"] if CONFIG.get("hermes_tidy_line") else "",
+                                           getattr(self, "rung_system", "")) if x)
         body = {"model": "hermes-agent", "stream": True,
-                "messages": [{"role": "system", "content": CONFIG["system_prompt"]},
+                "messages": [{"role": "system", "content": system},
                              # the clock goes at the END of the user turn: the cached prompt prefix stays intact
-                             {"role": "user", "content": f"{content}\n\n[현재 시각: {clock}]\n{CONFIG['spoken_style']}"
-                                                         + (f"\n{CONFIG['tidy_line_rule']}"
-                                                            if CONFIG.get("hermes_tidy_line") else "")}],
+                             {"role": "user", "content": f"{content}\n\n[현재 시각: {clock}]"}],
                 "model_options": {"reasoning": {"enabled": False}}}
         vm = getattr(self, "model_override", None) or CONFIG.get("voice_model")   # step-up picks a higher one
         if vm and vm.get("provider") and vm.get("model"):     # this conversation only: Hermes honours an
