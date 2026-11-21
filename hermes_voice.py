@@ -38,6 +38,7 @@ from PIL import Image, ImageDraw
 from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures
 
 import platform_compat as pc
+import answer_guard
 # The tray and the global hotkey need a desktop session (X11 on Linux). Without one the app runs headless.
 pc.pick_tray_backend()                              # Wayland bars (Omarchy's Waybar): StatusNotifier tray
 try:
@@ -3137,6 +3138,10 @@ class HermesVoice:
         self.stalled = False
         self.turn_ctx = {"request": text, "said": []}      # where we were if the user cuts in
         turn_done = threading.Event()
+        # each sentence is checked before it is spoken (answer_guard.py): narration dropped, 해요체, Celsius, and
+        # after a web search a sentence with a number no tool result has is dropped
+        guard = answer_guard.Guard(HERMES_HOME / "state.db", session_id, text, log) \
+            if CONFIG.get("answer_guard", True) else None
 
         def busy() -> bool:
             return not sentences.empty() or not pcm_q.empty() or self.play_lock.locked()
@@ -3150,6 +3155,10 @@ class HermesVoice:
             if _PLAN_TALK.search(s):             # Hermes thinking out loud: never read to the user
                 log.info("not spoken (Hermes' own plan): %s", s[:120])
                 return
+            if guard is not None:
+                s = guard.check(s)
+                if not s:
+                    return
             if voice["spoken_n"] < CONFIG["max_spoken_sentences"] and not self.more:
                 voice["spoken_n"] += 1
                 sentences.put(s)
@@ -3318,6 +3327,8 @@ class HermesVoice:
                         speak_or_hold(s)
                 elif kind == "tool":                                  # "지도에서 찾아볼게요." once per kind
                     voice["tool_calls"] += 1
+                    if guard is not None and re.search(r"web_(search|extract)|browser", str(payload.get("tool", ""))):
+                        guard.web_used()
                     if CONFIG.get("hermes_tidy_line"):                # the text after a tool is a new message:
                         head.update(buf="", done=False)               # it may start with '정리:' again
                     line = tool_filler(payload) if CONFIG["fillers_enabled"] else None
