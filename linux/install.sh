@@ -35,10 +35,13 @@ SYSPY=python3
 .venv/bin/pip install --upgrade pip
 .venv/bin/pip install -r requirements-linux.txt
 
-# Hermes_Workspace: notes + the PC helper Hermes calls (same place as on Windows: ~/Documents/Hermes_Workspace)
-WS="${HERMES_WORKSPACE:-$HOME/Documents/Hermes_Workspace}"
+# Hermes_Workspace: notes + the PC helpers Hermes calls. ~/Hermes_Workspace when it exists (dual-boot: the folder
+# shared with Windows), otherwise the same place as on Windows: ~/Documents/Hermes_Workspace
+if [ -n "${HERMES_WORKSPACE:-}" ]; then WS="$HERMES_WORKSPACE"
+elif [ -d "$HOME/Hermes_Workspace" ]; then WS="$HOME/Hermes_Workspace"
+else WS="$HOME/Documents/Hermes_Workspace"; fi
 mkdir -p "$WS"
-cp hermes_workspace/pc_helper_linux.py hermes_workspace/list_installed.py "$WS/"
+cp hermes_workspace/pc_helper_linux.py hermes_workspace/list_installed.py hermes_workspace/ask_guide_linux.py "$WS/"
 
 # app-menu launcher (Walker on Omarchy)
 mkdir -p "$HOME/.local/share/applications"

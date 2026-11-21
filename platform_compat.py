@@ -56,6 +56,8 @@ def workspace() -> Path:
     """Hermes_Workspace: notes and the PC helper scripts Hermes calls."""
     if os.environ.get("HERMES_WORKSPACE"):
         return Path(os.environ["HERMES_WORKSPACE"])
+    if not IS_WIN and (Path.home() / "Hermes_Workspace").is_dir():
+        return Path.home() / "Hermes_Workspace"        # dual-boot: the folder shared with Windows (Hermes' skills use it)
     return Path.home() / "Documents" / "Hermes_Workspace"
 
 

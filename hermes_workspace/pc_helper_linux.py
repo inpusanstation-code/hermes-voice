@@ -46,6 +46,30 @@ def _run(args: list[str], timeout: float = 10) -> str:
         return ""
 
 
+def _adopt_desktop_session() -> None:
+    """Hermes' gateway runs as a systemd user service, which has no HYPRLAND_INSTANCE_SIGNATURE / WAYLAND_DISPLAY /
+    DISPLAY and no Omarchy bin on PATH. Find the running desktop session ourselves so hyprctl, grim and app
+    launches still reach the screen (a no-op when started from the desktop)."""
+    run = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        socks = sorted((run / "hypr").glob("*/.socket.sock"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if socks:
+            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = socks[0].parent.name
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        way = sorted(p.name for p in run.glob("wayland-*") if not p.name.endswith(".lock"))
+        if way:
+            os.environ["WAYLAND_DISPLAY"] = way[0]
+    if not os.environ.get("DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        os.environ["DISPLAY"] = ":0"                       # XWayland / X11
+    os.environ.setdefault("XDG_RUNTIME_DIR", str(run))
+    path = os.environ.get("PATH", "").split(os.pathsep)
+    for extra in ("/usr/share/omarchy/bin", str(Path.home() / ".local/share/omarchy/bin")):
+        if Path(extra).is_dir() and extra not in path:
+            path.append(extra)
+    os.environ["PATH"] = os.pathsep.join(path)
+
+
+_adopt_desktop_session()
 HYPRLAND = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and shutil.which("hyprctl") is not None
 
 

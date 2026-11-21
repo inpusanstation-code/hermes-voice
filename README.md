@@ -166,3 +166,9 @@ bash linux/install.sh
 - **Omarchy 앱 이름**: "터미널" → `xdg-terminal-exec`, "작업관리자" → btop, "설정" → Omarchy 메뉴, "스크린샷/캡처도구" →
   `omarchy-capture-screenshot`, "메모장" → 텍스트 편집기가 없으면 `omarchy-launch-editor`
 - **마이크**: Omarchy 오디오 설정(wiremix)에서 기본 입력을 고르면 그걸 씀
+- **윈도우와 듀얼부팅 (Hermes 스킬·메모리 공유)**: `~/Hermes_Workspace`가 있으면(윈도우와 같이 쓰는 폴더) 그걸 작업 폴더로 씀.
+  스킬·메모리는 두 OS가 같이 읽으므로 윈도우 명령은 그대로 두고 리눅스 명령을 옆에 적음 —
+  `pc_helper.ps1` → `python3 ~/Hermes_Workspace/pc_helper_linux.py` (같은 인자), `ask_guide.ps1` → `ask_guide_linux.py`
+  (윈도우 파티션 `/mnt/windows`의 `guide_server.py`를 그대로 쓰고 리눅스 규칙으로 가이드를 받음). Hermes `config.yaml`의
+  `command_allowlist`에 이 리눅스 명령을 넣어야 승인 없이 돈다. Hermes 게이트웨이는 systemd 서비스라 Hyprland/Wayland 환경
+  변수가 없는데, `pc_helper_linux.py`가 실행 중인 Hyprland 세션을 스스로 찾아 붙음
