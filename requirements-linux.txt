@@ -11,3 +11,6 @@ sherpa-onnx
 livekit
 supertonic
 faster-whisper
+# faster-whisper on an NVIDIA GPU (ctranslate2 wants CUDA 12; Arch has 13). Harmless without a GPU
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*

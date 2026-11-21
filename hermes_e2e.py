@@ -9,8 +9,18 @@ import hermes_voice as hv
 
 text = sys.argv[1]
 sid = f"voice-test-{uuid.uuid4().hex[:8]}"
+vm = hv.CONFIG.get("voice_model")
+user = text
+if "--raw" not in sys.argv:                              # what the app really sends: rung notes + spoken style
+    note = hv.CONFIG["step_up_rule"] if hv.model_ladder() else ""
+    if hv.us_market_request(text):
+        note = (note + " " + hv.CONFIG["market_hint"].format(cmd=hv.market_cmd())).strip()
+    if vm and vm.get("note_file"):
+        note = (note + "\n" + hv.pc.shared_path(vm["note_file"]).read_text(encoding="utf-8")).strip()
+    clock = time.strftime("%Y-%m-%d %H:%M")
+    user = (f"{text}\n\n{note}" if note else text) + f"\n\n[현재 시각: {clock}]\n{hv.CONFIG['spoken_style']}"
 body = {"model": "hermes-agent", "stream": True,
-        "messages": [{"role": "system", "content": hv.CONFIG["system_prompt"]}, {"role": "user", "content": text}],
+        "messages": [{"role": "system", "content": hv.CONFIG["system_prompt"]}, {"role": "user", "content": user}],
         "model_options": {"reasoning": {"enabled": False}}}
 vm = hv.CONFIG.get("voice_model")                        # same model the voice app talks to (e.g. the local 9B)
 if vm and vm.get("provider") and vm.get("model") and "--hermes-default" not in sys.argv:
@@ -36,4 +46,4 @@ for raw in urllib.request.urlopen(req, timeout=300):
             out.append(piece)
     event = None
 print(f"  first text {first or -1:.1f}s, total {time.time() - t0:.1f}s | {sid}")
-print("  answer:", "".join(out).strip()[:300])
+print("  answer:", " / ".join("".join(out).strip().splitlines())[:600])

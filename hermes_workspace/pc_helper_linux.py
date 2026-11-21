@@ -448,6 +448,17 @@ def sysinfo() -> int:
         for line in g.splitlines():
             n, used, tot, util, temp = [x.strip() for x in line.split(",")]
             print(f"GPU: {n}, VRAM {used}/{tot}MB, 사용률 {util}%, {temp}°C")
+        # who holds the VRAM, so the answer doesn't guess ('게임 중인가 봐요' when it is our own local model)
+        apps = _run(["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"])
+        users = []
+        for line in apps.splitlines():
+            name, _, mem = line.rpartition(",")
+            base = os.path.basename(name.strip().split()[0]) if name.strip() else ""
+            label = {"llama-server": "로컬 AI 모델(지휘자 9B)", "ollama": "Ollama AI 모델"}.get(base, base)
+            if mem.strip().isdigit() and int(mem) >= 200:
+                users.append((int(mem), label))
+        if users:
+            print("VRAM 쓰는 프로그램: " + ", ".join(f"{label} {mem}MB" for mem, label in sorted(users, reverse=True)))
     for bat in Path("/sys/class/power_supply").glob("BAT*"):
         try:
             print(f"배터리: {(bat / 'capacity').read_text().strip()}% ({(bat / 'status').read_text().strip()})")

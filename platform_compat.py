@@ -245,14 +245,48 @@ _HALLUCINATIONS = re.compile(r"(시청해\s?주셔서\s?감사|구독과\s?좋�
                              r"자막\s?(제작|제공)|MBC\s?뉴스|끝까지\s?시청|감사합니다\.?$)")
 
 
+def _preload_cuda12() -> None:
+    """ctranslate2 (faster-whisper) is built for CUDA 12 and dlopens libcublas.so.12 / libcudnn*.so.9; Arch ships
+    CUDA 13. The pip wheels nvidia-cublas-cu12 / nvidia-cudnn-cu12 in the venv carry them: load them globally first
+    so ctranslate2's dlopen finds them (no LD_LIBRARY_PATH needed)."""
+    import ctypes
+    import glob
+    import site
+    for sp in site.getsitepackages():
+        for pat in ("nvidia/cublas/lib/libcublasLt.so.12", "nvidia/cublas/lib/libcublas.so.12",
+                    "nvidia/cudnn/lib/libcudnn*.so.9"):
+            for lib in sorted(glob.glob(os.path.join(sp, pat))):
+                try:
+                    ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+
+
 def _whisper_model(size: str, cfg: dict):
     with _WHISPER_LOCK:
         m = _WHISPER.get(size)
         if m is None:
             from faster_whisper import WhisperModel
-            m = WhisperModel(size, device=cfg.get("linux_asr_device", "cpu"),
-                             compute_type=cfg.get("linux_asr_compute_type", "int8"),
-                             cpu_threads=int(cfg.get("linux_asr_threads", 0) or 0))
+            # 'auto' (default): the GPU when there is one - 5 s -> 0.3 s for the big second pass, 1.3 -> 0.15 s
+            # for the first (RTX 3060 next to the 9B; both whisper models take ~1 GB)
+            dev = cfg.get("linux_asr_device") or "auto"
+            m = None
+            if dev in ("auto", "cuda"):
+                try:
+                    import ctranslate2
+                    if ctranslate2.get_cuda_device_count() > 0:
+                        _preload_cuda12()
+                        m = WhisperModel(size, device="cuda",
+                                         compute_type=cfg.get("linux_asr_compute_type_gpu", "int8_float16"))
+                        import numpy as np
+                        list(m.transcribe(np.zeros(16000, np.float32), language="ko")[0])   # fail here, not mid-phrase
+                except Exception as e:  # noqa: BLE001
+                    import logging
+                    logging.getLogger("hermes-voice").warning("whisper %s on GPU failed (%s); using CPU", size, e)
+                    m = None
+            if m is None:
+                m = WhisperModel(size, device="cpu", compute_type=cfg.get("linux_asr_compute_type", "int8"),
+                                 cpu_threads=int(cfg.get("linux_asr_threads", 0) or 0))
             _WHISPER[size] = m
         return m
 

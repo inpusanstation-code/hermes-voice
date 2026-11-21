@@ -152,6 +152,12 @@ DEFAULTS = {
     "guide_python": str(pc.NEW_MODEL_PY),
     "guide_server": str(pc.NEW_MODEL / "guide_server.py"),
     "guide_pending_minutes": 60,
+    # 19:56-19:58: '미국 증시 브리핑' took 27-64 s of web search and once briefed KOSPI. The workspace script reads the
+    # latest close in ~1 s (indices, big movers, closing news) without touching the morning Discord briefing's state.
+    "market_hint": ("[음성 앱 메모(미국 증시): 웹 검색하지 말고 먼저 terminal로 {cmd} 를 한 번 실행해라. 그 결과(마감 지수, "
+                    "크게 움직인 종목, 마감 뉴스)만 가지고 세 문장 안쪽으로 옆 사람에게 말하듯 브리핑해라. 퍼센트는 소수점 한 "
+                    "자리로, 날짜는 '어젯밤'·'지난 금요일'처럼 말해라. 한국 증시(코스피) 얘기는 하지 마라.]"),
+    "market_cmd": None,             # None = this system's default (see market_cmd())
     "cloud_default": {"provider": "anthropic", "model": "claude-haiku-5-5", "spoken": "클로드의 하이쿠 5.5"},
     "clean_requests": True,         # tidy what the user said (fillers, repeats, '…해 달라고' -> '…해 줘') before Hermes
     # Typeless-style rewrite by the local model (refine.py): keep only the final version of a changed mind
@@ -1051,6 +1057,10 @@ _ASR_FIXES = [
     (re.compile(r"크림\s?(?:데저트|디저트)"), "크림슨 데저트"),   # Crimson Desert, heard as 크림데저트 (05:20)
     (re.compile(r"(?:프로젝트\s?)?(?:존|좀비|촘)\s?보이드"), "프로젝트 좀보이드"),   # heard as '존 보이드' (05:27)
     (re.compile(r"뭐가인지"), "뭐가 있는지"),                          # '게임 뭐가 있는지' heard as '뭐가인지' (05:31)
+    # 19:56-19:57 '미증시' heard as '위증시' / '미정시' and briefed as the Korean market (KOSPI)
+    (re.compile(r"(?<![가-힣])(위|미|비|이)\s?(증시|정시|쯩시|증세)(?=\s|$|[.,?!]|소식|브리핑|뉴스|어때|좀)"), "미국 증시"),
+    (re.compile(r"미\s?증권"), "미국 증권"),
+    (re.compile(r"(?<![가-힣])미장(?=\s|$|[.,?!]|소식|브리핑|어때)"), "미국 증시"),
     (re.compile(r"(티비|TV|tv|텔레비)\s?수리"), r"\1 소리"),            # 'TV 소리를 왜 받아들이냐' heard as 'TV 수리' (04:32)
     # '재미나이 앱켜주' (04:57): the ASR drops the last vowel of 줘 and glues the verb to 앱
     (re.compile(r"(앱|어플)(?=켜|열어|꺼|닫아|틀어|실행)"), r"\1 "),
@@ -1188,8 +1198,13 @@ def fix_names(text: str) -> str:
     return text
 
 
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+
+
 def speakable(text: str) -> str:
     text = fix_names(text)
+    # the local 9B sometimes slips a Chinese character into Korean ('잘動하고'): the voice would read it as noise
+    text = _CJK.sub("", text)
     for pattern, repl in _MD:
         text = pattern.sub(repl, text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -1842,7 +1857,47 @@ class HermesVoice:
                "waited": 0.0, "silence": 0.0, "done": threading.Event(), "result": None, "duplex": True,
                "max_sec": CONFIG["max_utterance_sec"]}
         self.watch_speaker(seg)                       # ends the phrase when the user stops but the TV doesn't
+        self.watch_stop(seg)                          # '그만 그만 그만해…' over us: stop before the phrase ends
         return seg
+
+    def watch_stop(self, seg: dict) -> None:
+        """While we speak or think, peek at a phrase that is still going on. 19:59 '그건 TV 소리야 … 그만해 그만해
+        그만하라고' ran 12.7 s and only then stopped us: the user kept repeating it because nothing happened. Every
+        ~1.5 s of new audio (from 2 s on) the phrase so far is written down; a stop / 'that's wrong' / 'not called'
+        stops us right away. The finished phrase is still handled as usual (a new request in it is not lost)."""
+        sec = FRAME / ENGINE_RATE
+        first, step = int(CONFIG.get("early_stop_after_sec", 2.0) / sec), int(1.5 / sec)
+
+        def run() -> None:
+            nxt = first
+            while not seg["done"].wait(0.3):
+                frames = seg.get("frames") or []
+                if not seg.get("started") or not self.barge_ok or len(frames) < nxt:
+                    if not seg.get("started"):
+                        nxt = first
+                    continue
+                nxt = len(frames) + step
+                audio = np.concatenate(frames)
+                if self.speaker.active:
+                    ok, _su, _sb = self.speaker.check(audio, strict=True)
+                    if not ok:
+                        continue
+                try:
+                    text = transcribe(audio, second_pass=False)
+                except RuntimeError:
+                    continue
+                if not self.barge_ok or seg["done"].is_set() and seg.get("result") is None:
+                    return
+                t = re.sub(r"[.,!?~…]+", " ", text)
+                if barge_intent(t) == "stop" or is_oops_reaction(t) or is_not_called(t) or tail_stop(t):
+                    log.info("early stop while the phrase goes on (%.1fs): %s", len(frames) * sec, text)
+                    seg["early_stopped"] = text
+                    self.input_status("✋ 멈췄어요")
+                    self.stopped_by_user()
+                    self.barge_in()
+                    return
+
+        threading.Thread(target=run, daemon=True).start()
 
     def feed_input(self, asr: np.ndarray, rms: float) -> None:
         """Audio thread: cut the mic into phrases continuously; each finished phrase goes to input_worker."""
@@ -1931,6 +1986,9 @@ class HermesVoice:
             # passed the plain voice check (no rescue) and is a real request: one more sample of the user's voice
             threading.Thread(target=self.speaker.learn_user, args=(audio,), daemon=True).start()
         busy = self.barge_ok                             # we are speaking / thinking right now
+        if seg.get("early_stopped") and (barge_intent(text) == "stop" or tail_stop(text)) and not is_not_called(text):
+            log.info("ASR (already stopped early): %s", text)
+            return
         log.info("ASR %.1fs (%.1fs audio)%s: %s", time.time() - t, len(audio) / ENGINE_RATE,
                  " [over the app]" if busy or seg.get("busy_at_start") else "", text)
         save_utterance(raw, text, "over" if busy else "")
@@ -2417,7 +2475,14 @@ class HermesVoice:
                                        "직전 답을 되풀이하지 말고 이번 말을 기준으로 다시 이해해서 답해라.]")
                     timeout = CONFIG["question_followup_sec"]
                     continue
-                if is_not_called(text):                   # '안 불렀다고' / '그건 티비 소리라고': our mistake
+                if is_not_called(text) and request_in_not_called(text):
+                    # 'TV 소리 듣지 말고 미국 증시 브리핑 해': drop what the TV started, answer the real request
+                    real = request_in_not_called(text)
+                    log.info("user says the last one was the TV, real request: %s -> %s", text, real)
+                    self.cancel_jobs("not called")
+                    self.say("아, 티비 소리였네요.")
+                    text = real
+                elif is_not_called(text):                 # '안 불렀다고' / '그건 티비 소리라고': our mistake
                     log.info("user says we were not called: %s", text)
                     self.cancel_jobs("not called")
                     self.say("아, 제가 잘못 들었네요. 들어갈게요.")
@@ -2994,6 +3059,9 @@ class HermesVoice:
                                      "처리해라.]").strip()
             if not top:
                 note = (note + " " + CONFIG["step_up_rule"]).strip()
+            if us_market_request(request):
+                note = (note + " " + CONFIG["market_hint"].format(cmd=market_cmd())).strip()
+                log.info("market hint added for: %s", request[:60])
             recent_pc = time.time() - getattr(self, "last_pc_trouble_at", 0) < window
             if m.get("guides") and recent_pc and guide_failed(request):   # '소리가 아직 안 나와'도 여기(짧은 말만)
                 note = (note + " " + CONFIG["guide_retry_note"]).strip()   # 해 본 가이드가 안 통함 → 새 가이드
@@ -4633,6 +4701,22 @@ def is_not_called(text: str) -> bool:
     return bool(_NOT_CALLED.search(clean_utterance(fix_asr(text or ""))))
 
 
+_TV_ASIDE = re.compile(r"(그건\s?|저건\s?|이건\s?)?(티비|tv|텔레비전?)\s?(소리|수리)\S*\s*((는|를|에|은|도)\s*)?"
+                       r"((듣지|반응하지|대답하지|답하지|신경\s?쓰지)\s?(말고|마|마라|말라고|말라니까)?)?", re.I)
+
+
+def request_in_not_called(text: str) -> str:
+    """19:59 '미국 증시 오늘 소식을 브리핑 해보라고 TV 소리 듣지 말고' read as 'we weren't called' and the request
+    was dropped. Remove the TV aside; what is left, if it is a request of its own, is the user's real request."""
+    t = clean_utterance(fix_asr(text or ""))
+    rest = _TV_ASIDE.sub(" ", t)
+    rest = _NOT_CALLED.sub(" ", rest)
+    rest = re.sub(r"(내가\s?(물어본|말한)\s?(거야|거라고|건데))", " ", rest)
+    rest = re.sub(r"\s+", " ", rest).strip(" ,.")
+    asks = _ACTION_REQUEST.search(rest) or re.search(r"(브리핑|요약|정리해|말해|얘기해)", rest)
+    return rest if asks and len(norm(rest)) >= 6 and looks_like_request(rest) and not is_stop_request(rest) else ""
+
+
 def is_tv_like(text: str) -> bool:
     """Polite-only lines not said to us ('…장군에게 꿈을 꾸셨습니다', '…그렇다고요'): TV dialogue, not a request."""
     cleaned = clean_utterance(fix_asr(text or ""))
@@ -4692,6 +4776,20 @@ def is_directed_at_us(text: str) -> bool:
     return bool(_ACTION_REQ.search(cleaned))
 
 
+_TAIL_STOP = re.compile(r"(그만|그만해|그만해요|그만하라고|그만하라니까|멈춰|멈춰요|멈춰봐|멈추라고|스톱|스탑|조용히?\s?해?|"
+                        r"닥쳐|중지|됐어|됐다고)$")
+
+
+def tail_stop(text: str) -> bool:
+    """The phrase ENDS on a stop said at least twice, or once after only short words ('어? 됐다 자 멈춰 멈춰',
+    '그건 아니고 그만해 그만해'), and asks for nothing else: stop. '음악 멈춰 줘' / '그만 찾고 유튜브 열어' are requests."""
+    words = [w for w in re.sub(r"[.,!?~…]+", " ", text or "").split() if w]
+    if not words or not _TAIL_STOP.fullmatch(words[-1]) or _ACTION_REQUEST.search(" ".join(words)):
+        return False
+    stops = sum(bool(_TAIL_STOP.fullmatch(w) or _STOP_WORD.match(w)) for w in words)
+    return stops >= 2 or len(words) <= 4
+
+
 def barge_intent(text: str) -> str:
     """'ignore' (nothing usable) | 'continue' (a backchannel: '응', '오 좋다') | 'stop' ('잠깐', '그만')
     | 'interrupt' (a correction, question or new request: stop and answer it)."""
@@ -4703,9 +4801,11 @@ def barge_intent(text: str) -> str:
     compact = re.sub(r"\s+", " ", t).strip()
     if _STOP.match(compact.rstrip("요 ").strip() or compact):
         return "stop"
-    words = compact.split()                  # '그만해 멈추라고', '야 좀 멈춰 봐', '그만 그만', '취소해'
+    words = [w.strip("?") for w in compact.split() if w.strip("?")]   # '그만해 멈추라고', '야 좀 멈춰 봐', '취소해'
     if any(_STOP_WORD.match(w) for w in words) and \
             all(_STOP_WORD.match(w) or w in _STOP_FILLER for w in words):
+        return "stop"
+    if tail_stop(compact):                   # 19:56 '어? 됐다. 자, 멈춰. 멈춰.' went to Hermes as a request
         return "stop"
     if _QUESTIONISH.search(compact):
         return "interrupt"
@@ -4927,6 +5027,25 @@ PC_FAULT = re.compile(r"(안 ?(돼|되|된|나|나와|나오|켜|먹|잡|들려|
 PC_HOWTO = re.compile(r"(고쳐|해결|최신 ?(버전)?인지|깔고 ?싶|설치하(고|려)|설치 ?방법|정리하고 ?싶|정리해 ?줘|어떻게 (깔|설치|정리|바꾸|설정))")
 GUIDE_DONE = re.compile(r"(됐어|됐다|된다|되네|돼요|됐네|됐습니다|해결|고쳐졌|나온다|나와요|잘 ?돼|이제 ?(돼|되|잘))")
 GUIDE_NOT = re.compile(r"(안 ?(돼|되|나)|아직|여전히|그대로|똑같)")
+
+
+US_MARKET = re.compile(r"(미국\s?증시|미국\s?주식|미국\s?증권|미장|뉴욕\s?증시|나스닥|다우\s?(존스|지수)?|s&p|에스\s?앤\s?피|"
+                       r"필라델피아\s?반도체)", re.I)
+
+
+def us_market_request(text: str) -> bool:
+    """'미국 증시 브리핑 해 줘', '나스닥 어때', '미장 소식' (not '삼성전자 주가')."""
+    return bool(US_MARKET.search((text or "").split("[")[0]))
+
+
+def market_cmd() -> str:
+    if CONFIG.get("market_cmd"):
+        return CONFIG["market_cmd"]
+    script = WORKSPACE / "us_market_briefing.py"
+    if pc.IS_WIN:   # the interpreter Hermes' own cron uses for this script (it has Pillow)
+        py = next(iter(sorted((HERMES_HOME / "tools").glob("python-3*-win32-x64/python.exe"), reverse=True)), None)
+        return f'"{py or "python"}" "{script}" --voice'
+    return f"/usr/bin/python3 {script} --voice"
 
 
 def pc_trouble(text: str) -> bool:

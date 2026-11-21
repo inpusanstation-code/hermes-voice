@@ -145,10 +145,12 @@ bash linux/install.sh
 **`config.json`의 리눅스 전용 설정 (선택)**
 ```json
 {"linux_asr_model": "small", "linux_asr_model_second": "large-v3-turbo",
- "linux_asr_device": "cpu", "linux_asr_compute_type": "int8"}
+ "linux_asr_device": "auto", "linux_asr_compute_type": "int8", "linux_asr_compute_type_gpu": "int8_float16"}
 ```
 - `linux_asr_model`: 1차 인식 (빠름 `base`/`small`, 정확 `medium`/`large-v3-turbo`), `linux_asr_model_second`: 명령어 재확인용
-- NVIDIA GPU가 있으면 `"linux_asr_device": "cuda"`, `"linux_asr_compute_type": "float16"`
+- `linux_asr_device`: 기본 `auto` = NVIDIA GPU가 있으면 GPU, 안 되면 CPU (`cpu`로 고정 가능). RTX 3060에서 재확인(large-v3-turbo)
+  5초 → 0.3초, 1차(small) 1.3초 → 0.15초. Arch는 CUDA 13이라 faster-whisper가 찾는 CUDA 12 라이브러리를 venv에 pip로 둠
+  (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`, requirements-linux.txt에 있음). 앱이 미리 불러 와서 LD_LIBRARY_PATH는 필요 없음
 - `wake_model`: Hermes가 `~/.hermes`가 아닌 곳에 있을 때 `hey_hermes.tflite` 경로
 - `strata_control_cmd`: 예 `["/path/strata_ctl.sh"]` — 마지막 인자로 `on|off|status|auto`를 받고, 상태면 `running=yes`를 출력하는 스크립트
 - 깨우기 단어 모델(`hey_hermes.tflite`)을 못 찾으면 깨우기 단어만 꺼지고 F8 / Enter / `--toggle`로는 쓸 수 있음
@@ -163,6 +165,9 @@ bash linux/install.sh
   - PC 가이드는 `skills/guides`(= `D:\HermesShared\skills`)에 같이 저장되고, `platforms:`가 다른 OS뿐인 가이드는 목록에서 뺌
   - Ollama 모델은 `C:\Users\incho\.ollama\models`를 그대로 씀(`OLLAMA_MODELS`) — 한쪽에서 받은 모델이 다른 쪽에도 보임
   - `config.json`의 `C:\Users\incho\…` 경로(`note_file` 등)는 리눅스에서 `/mnt/windows/Users/incho/…`로 읽음
+  - 목소리 인식(TV 거르기)·밤새 개선 자료: `bash linux/share_with_windows.sh` — `speaker_profile.json`(등록한 목소리, 학습한
+    TV·배경 소리), `learned/`, `~/.cache/speaker-id`(모델)를 윈도우 설치본에 링크. 이게 없으면 리눅스에서는 화자 확인이 꺼져
+    TV 소리에 그대로 답함
   - new-model 스크립트용 리눅스 파이썬: `~/.local/share/new-model-venv` (윈도우 `.venv`는 리눅스에서 못 씀)
 
 ### Omarchy (Arch + Hyprland)
