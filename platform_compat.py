@@ -40,6 +40,25 @@ DETACHED = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW) if IS_WIN
 
 
 # ── paths ────────────────────────────────────────────────────────────────────────────────────────
+# The local 9B conductor's project (training data, LoRA adapters, coach notes, guide drafts) exists once, on the
+# Windows partition; Linux reads and writes the same files there so progress on either system is shared.
+WIN_HOME_ON_LINUX = Path(os.environ.get("WIN_HOME_ON_LINUX") or "/mnt/windows/Users/incho")
+
+
+def shared_path(p: str | os.PathLike) -> Path:
+    """A path written on either system, as this system sees it: 'C:\\Users\\incho\\x' -> /mnt/windows/Users/incho/x
+    on Linux (files shared through the Windows partition), unchanged on Windows."""
+    s = str(p)
+    if not IS_WIN and len(s) > 2 and s[1] == ":" and s[0].upper() == "C":
+        return Path("/mnt/windows") / s[3:].replace("\\", "/")
+    return Path(s)
+
+
+NEW_MODEL = (Path.home() if IS_WIN else WIN_HOME_ON_LINUX) / "Documents" / "claude code" / "new-model"
+NEW_MODEL_PY = (NEW_MODEL / ".venv" / "Scripts" / "python.exe" if IS_WIN
+                else Path.home() / ".local" / "share" / "new-model-venv" / "bin" / "python")
+
+
 def hermes_home() -> Path:
     if os.environ.get("HERMES_HOME"):
         return Path(os.environ["HERMES_HOME"])

@@ -94,7 +94,10 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 - hex 앱 실행 중 (CPU 전사; 꺼져 있으면 앱이 띄움 — 단독 CLI는 GPU를 써서 Strata를 죽일 수 있어 사용 안 함)
 - `%LOCALAPPDATA%\hermes\hermes-agent\tools\wakewords\hey_hermes.tflite`, Hermes 번들 ffmpeg
 
-## 모델 단계 올리기 (하이쿠 → 소네트 → 오퍼스)
+## 모델 단계 올리기 (로컬 지휘자 9B → 하이쿠 → 소네트 → 오퍼스)
+- **첫 칸 = 로컬 지휘자 9B** (`conductor-9b`: Qwen3.5-9B + 직접 학습한 LoRA, llama-server 포트 8082, 프로젝트는 `new-model`).
+  그 칸에만 행동 메모(`note_file` = `conductor_train/coach_live.md`)를 붙이고, PC 문제로 들리는 요청에는 지금 있는 PC 가이드 목록을
+  붙여 가이드부터 열게 함(`"guides": true`, `guide_hint`). "됐어"라고 하면 받은 가이드를 앱이 `guide_server.py --result`로 스킬에 저장
 - **음성:** 앱이 직접 처리 (`voice_model_ladder`, 설정 패널 › 대화). 하이쿠가 `[STEP_UP]`이라고 넘기거나, 실패하거나, 사용자가 "아니 그게 아니라/다시 해" 하면 같은 요청을 한 단계 위 모델이 각자의 대화에서 처리.
 - **디스코드·CLI·cron (Hermes 쪽):** Hermes 기본 모델을 하이쿠 5.5로 두고, `SOUL.md`의 규칙에 따라 어려운 일은 `hermes_scripts/step_up.py`(Hermes `scripts/`에 둠)로 소네트 → 오퍼스에게 넘김. Hermes 기본 모델이 Claude가 아니면 스크립트는 쓰지 않음.
 
@@ -151,6 +154,16 @@ bash linux/install.sh
 - 깨우기 단어 모델(`hey_hermes.tflite`)을 못 찾으면 깨우기 단어만 꺼지고 F8 / Enter / `--toggle`로는 쓸 수 있음
 - Strata 켜고 끄기(`Strata_Control.ps1`)는 윈도우 전용 — 리눅스에서는 `strata_control_cmd`를 주지 않으면 그 명령만 안 됨
 - `live_test.py`, `degenerate_check.py`, `close_check.py`, `approval_check.py` 같은 윈도우 실기 점검 스크립트는 윈도우용 그대로
+
+- **로컬 지휘자 9B · Ollama (윈도우와 공유)**: `bash linux/conductor_setup.sh` — llama.cpp b11370(윈도우와 같은 빌드)을 CUDA로 빌드하고
+  사용자 서비스 `conductor-9b.service`(8082)·`ollama.service`(11434)를 켬. 복사본은 만들지 않음:
+  - `new-model`(학습 데이터·LoRA 어댑터·행동 메모·가이드 초안·시험 결과)은 윈도우 파티션 그대로 씀. 실행기 `serve_conductor.py`도 공용이라
+    어댑터를 어느 쪽에서 바꾸든 둘 다 따라감. 기본 모델은 LM Studio의 `Qwen3.5-9B-Q6_K.gguf`
+  - `loop/collect.py`는 두 OS의 Hermes 대화 기록(`state.db`)을 다 읽어 같은 `failures.jsonl`에 모음(각 줄 `"os"`, 겹치는 대화는 한 번만)
+  - PC 가이드는 `skills/guides`(= `D:\HermesShared\skills`)에 같이 저장되고, `platforms:`가 다른 OS뿐인 가이드는 목록에서 뺌
+  - Ollama 모델은 `C:\Users\incho\.ollama\models`를 그대로 씀(`OLLAMA_MODELS`) — 한쪽에서 받은 모델이 다른 쪽에도 보임
+  - `config.json`의 `C:\Users\incho\…` 경로(`note_file` 등)는 리눅스에서 `/mnt/windows/Users/incho/…`로 읽음
+  - new-model 스크립트용 리눅스 파이썬: `~/.local/share/new-model-venv` (윈도우 `.venv`는 리눅스에서 못 씀)
 
 ### Omarchy (Arch + Hyprland)
 `bash linux/install.sh`가 Omarchy를 알아보고 알아서 맞춰 준다 (`linux/omarchy_setup.sh`, 다시 실행해도 안전).

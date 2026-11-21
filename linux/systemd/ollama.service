@@ -1,0 +1,15 @@
+[Unit]
+Description=Ollama (models shared with Windows: C:\Users\incho\.ollama\models)
+After=network-online.target
+
+[Service]
+# One copy of the models on the Windows partition; pulls/deletes here show up in Windows Ollama too.
+Environment=OLLAMA_MODELS=/mnt/windows/Users/incho/.ollama/models
+Environment=OLLAMA_HOST=127.0.0.1:11434
+ExecStartPre=/usr/bin/sh -c 'until mountpoint -q /mnt/windows; do sleep 1; done'
+ExecStart=/usr/bin/ollama serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Local conductor 9B (Qwen3.5-9B + LoRA, llama-server :8082) - shared with Windows new-model
+After=default.target
+
+[Service]
+# Same launcher as Windows (start_conductor.vbs); adapter/base model are chosen in serve_conductor.py on the
+# Windows partition, so a change made on either system applies to both.
+WorkingDirectory=/mnt/windows/Users/incho/Documents/claude code/new-model
+ExecStartPre=/usr/bin/sh -c 'until mountpoint -q /mnt/windows; do sleep 1; done'
+ExecStart=%h/.local/share/new-model-venv/bin/python -B conductor_train/serve_conductor.py
+ExecStopPost=/usr/bin/rm -f "/mnt/windows/Users/incho/Documents/claude code/new-model/models/lora/conductor_server.linux.pid"
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -12,6 +12,9 @@ sid = f"voice-test-{uuid.uuid4().hex[:8]}"
 body = {"model": "hermes-agent", "stream": True,
         "messages": [{"role": "system", "content": hv.CONFIG["system_prompt"]}, {"role": "user", "content": text}],
         "model_options": {"reasoning": {"enabled": False}}}
+vm = hv.CONFIG.get("voice_model")                        # same model the voice app talks to (e.g. the local 9B)
+if vm and vm.get("provider") and vm.get("model") and "--hermes-default" not in sys.argv:
+    body.update(provider=vm["provider"], model=vm["model"])
 req = urllib.request.Request(hv.CONFIG["api_url"], data=json.dumps(body).encode(), headers={
     "Authorization": f"Bearer {hv.api_key()}", "Content-Type": "application/json", "X-Hermes-Session-Id": sid})
 t0, first, out, event = time.time(), None, [], None

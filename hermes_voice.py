@@ -138,6 +138,20 @@ DEFAULTS = {
                      "시간·날씨, 지도, 잡담은 절대 넘기지 말고 네가 바로 답해라. 넘기는 건 딱 세 가지뿐이다: 코드나 파일 내용을 "
                      "읽고 분석·작성·수정하는 일, 이 PC에서 명령을 여러 번 실행해 가며 오류 원인을 찾는 일, 여러 파일에 걸친 "
                      "작업 계획 세우기. 이때만 도구를 하나도 쓰지 말고 답 전체를 '[STEP_UP]' 한 단어로만 해라.]"),
+    # PC 문제 가이드(2026-11-19): 9B가 학습으로는 '가이드 먼저' 습관을 못 들여서 앱이 그 요청에만 한 줄 붙인다.
+    # 사다리 칸에 "guides": true 가 있을 때만. 해결됐다는 말이 오면 앱이 guide_server.py --result로 직접 저장한다.
+    "guide_hint": ("[음성 앱 메모(PC 문제): terminal(pc_helper sysinfo 포함)이나 tool_search를 먼저 부르지 마라. 첫 도구는 skill_view다. 지금 있는 PC 가이드는 아래뿐이다:\n{guides}\n"
+                   "이 문제에 맞는 가이드를 하나 골라 skill_view로 열어라. 맞는 게 없으면 ask-claude-new-guide를 열어라. "
+                   "연 가이드는 1단계부터 한 단계씩 terminal로 실행하고, ⚠ 단계는 먼저 사용자에게 물어라.]"),
+    "guide_retry_note": ("[음성 앱 메모: 사용자가 방금 해 본 방법으로는 아직 안 된다고 했다. ask-claude-new-guide를 skill_view로 열고, "
+                         "그 1단계의 -Tried에 지금까지 해 본 것과 결과를 적어 새 가이드를 받아 따라라.]"),
+    # skills/ is D:\HermesShared\skills on both systems, so guides saved on either one are seen by both
+    "guide_dir": str(HERMES_HOME / "skills" / "guides"),
+    "guide_done_note": "[음성 앱 메모: 사용자가 방금 가이드 '{name}'로 해결됐다고 했다. 앱이 가이드를 저장해 뒀으니 도구 없이 짧게 다행이라고만 답해라.]",
+    # new-model (training data, adapters, guide drafts) lives once, on the Windows partition; Linux uses it in place
+    "guide_python": str(pc.NEW_MODEL_PY),
+    "guide_server": str(pc.NEW_MODEL / "guide_server.py"),
+    "guide_pending_minutes": 60,
     "cloud_default": {"provider": "anthropic", "model": "claude-haiku-5-5", "spoken": "클로드의 하이쿠 5.5"},
     "clean_requests": True,         # tidy what the user said (fillers, repeats, '…해 달라고' -> '…해 줘') before Hermes
     # Typeless-style rewrite by the local model (refine.py): keep only the final version of a changed mind
@@ -2956,6 +2970,18 @@ class HermesVoice:
             return self.run_turn(request, session_id)
         tier = min(tier, len(ladder) - 1)
         base_note, reason = self.turn_note, ""
+        window = float(CONFIG.get("guide_pending_minutes", 60)) * 60
+        if (any(x.get("guides") for x in ladder) and guide_solved(request)
+                and time.time() - getattr(self, "last_pc_trouble_at", 0) < window):   # 최근에 PC 문제를 말했을 때만
+            # '됐어' 직후: ask_claude로 받은 가이드가 아직 결과 없이 남아 있으면 앱이 직접 '됐다'로 저장한다
+            try:
+                p = json.loads(guide_cli("--pending", str(CONFIG.get("guide_pending_minutes", 60))) or "{}")
+            except json.JSONDecodeError:
+                p = {}
+            if p.get("name"):
+                out = guide_cli("--result", p["name"], "1", f"사용자: {request.split('[')[0].strip()[:80]}")
+                log.info("guide %s marked worked: %s", p["name"], out)
+                base_note = (base_note + " " + CONFIG["guide_done_note"].format(name=p["name"])).strip()
         while True:
             m, top = ladder[tier], tier == len(ladder) - 1
             self.model_override = m if tier else None          # tier 0 = the voice model itself
@@ -2968,6 +2994,19 @@ class HermesVoice:
                                      "처리해라.]").strip()
             if not top:
                 note = (note + " " + CONFIG["step_up_rule"]).strip()
+            recent_pc = time.time() - getattr(self, "last_pc_trouble_at", 0) < window
+            if m.get("guides") and recent_pc and guide_failed(request):   # '소리가 아직 안 나와'도 여기(짧은 말만)
+                note = (note + " " + CONFIG["guide_retry_note"]).strip()   # 해 본 가이드가 안 통함 → 새 가이드
+                log.info("guide retry hint for: %s", request[:60])
+            elif m.get("guides") and pc_trouble(request):   # PC 문제: 이 요청에만 '가이드 먼저' + 지금 있는 가이드 목록
+                note = (note + " " + CONFIG["guide_hint"].format(guides=guide_list())).strip()
+                self.last_pc_trouble_at = time.time()
+                log.info("guide hint added for: %s", request[:60])
+            if m.get("note_file"):               # a rung's own behaviour note (the local 9B conductor's coach note)
+                try:
+                    note = (note + "\n" + pc.shared_path(m["note_file"]).read_text(encoding="utf-8")).strip()
+                except OSError as e:
+                    log.warning("rung note %s not read: %s", m["note_file"], e)
             self.turn_note = note
             sid = session_id if tier == 0 else f"{session_id}-{m.get('tag') or tier}"
             log.info("model tier %d (%s) for: %s", tier, m["model"], request[:80])
@@ -3925,7 +3964,7 @@ def model_command(text: str, awaiting: bool = False) -> tuple[str, str | None] |
 
 
 SWITCH_MODEL_PY = HERMES_HOME / "scripts" / "switch_model.py"
-_LOCAL_PROVIDERS = {"strata", "ollama-local", "llamacpp"}
+_LOCAL_PROVIDERS = {"strata", "ollama-local", "llamacpp", "conductor-9b"}
 
 
 def voice_model_key() -> str:
@@ -4877,6 +4916,71 @@ def strip_echo(heard: str, spoken: str) -> str:
 def asks_question(text: str) -> bool:
     tail = (text or "").strip()[-60:]
     return tail.endswith("?") or bool(re.search(r"(까요|나요|할래요|주세요|알려주세요)[.!]?$", tail))
+
+
+# PC 문제 = 기기·기능 이름 + 고장 말 (둘 다 있어야). 하는 방법을 묻는 PC 작업도 넣는다.
+PC_TOPIC = re.compile(r"(소리|스피커|이어폰|헤드셋|헤드폰|마이크|와이파이|와이 ?파이|인터넷|네트워크|랜선|유선|블루투스|프린터|"
+                      r"화면|모니터|해상도|키보드|마우스|USB|usb|드라이버|업데이트|윈도우|컴퓨터|컴|PC|피시|노트북|게임|앱|"
+                      r"프로그램|설치|스팀|디스크|용량|저장 ?공간|시계|시간|알림|그래픽|공유 ?폴더|부팅|브라우저|크롬|엣지|시작 ?프로그램)")
+PC_FAULT = re.compile(r"(안 ?(돼|되|된|나|나와|나오|켜|먹|잡|들려|열려|떠|붙|연결)|못 ?(들|했|해|찾|잡)|먹히지|꺼져|꺼지|끊|느려|느리|버벅|렉|튕|멈춰|멈추|먹통|오류|에러|"
+                      r"깜빡|늦어|늦게|빨라|이상해|이상하|고장|꽉 ?차|가득|틀려|틀리|인식|시끄러|작아|커서|안 ?맞)")
+PC_HOWTO = re.compile(r"(고쳐|해결|최신 ?(버전)?인지|깔고 ?싶|설치하(고|려)|설치 ?방법|정리하고 ?싶|정리해 ?줘|어떻게 (깔|설치|정리|바꾸|설정))")
+GUIDE_DONE = re.compile(r"(됐어|됐다|된다|되네|돼요|됐네|됐습니다|해결|고쳐졌|나온다|나와요|잘 ?돼|이제 ?(돼|되|잘))")
+GUIDE_NOT = re.compile(r"(안 ?(돼|되|나)|아직|여전히|그대로|똑같)")
+
+
+def pc_trouble(text: str) -> bool:
+    t = (text or "").split("[")[0]
+    return bool(PC_TOPIC.search(t) and (PC_FAULT.search(t) or PC_HOWTO.search(t)))
+
+
+def guide_solved(text: str) -> bool:
+    """'오 이제 된다', '됐어 고마워' 같은 짧은 해결 보고 (안 돼·아직 같은 말이 섞이면 아니다)."""
+    t = (text or "").split("[")[0].strip()
+    return len(t) <= 40 and bool(GUIDE_DONE.search(t)) and not GUIDE_NOT.search(t)
+
+
+def guide_failed(text: str) -> bool:
+    """'아직 안 돼', '그대로야' 같은 짧은 '안 됐다' 보고."""
+    t = (text or "").split("[")[0].strip()
+    return len(t) <= 40 and bool(re.search(r"(안 ?(돼|되|나|나와)|그대로|똑같|여전히|안 ?고쳐)", t))
+
+
+def guide_list() -> str:
+    """Hermes 스킬 폴더의 PC 가이드 목록 '- 이름: 설명' (늘 있는 ask-claude-new-guide는 맨 끝)."""
+    root, rows, last = Path(CONFIG.get("guide_dir") or ""), [], ""
+    for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
+        try:
+            head = f.read_text(encoding="utf-8")[:1500]
+        except OSError:
+            continue
+        plat = re.search(r"^platforms:\s*\[?([^\]\n]*)", head, re.M)   # shared folder: skip the other OS's guides
+        if plat and plat.group(1).strip():
+            names = {x.strip().strip("'\"").lower() for x in plat.group(1).split(",")}
+            if ("windows" if pc.IS_WIN else "linux") not in names:
+                continue
+        n = re.search(r"^name:\s*(\S+)", head, re.M)
+        d = re.search(r"^description:\s*(.+)$", head, re.M)
+        line = f"- {n.group(1) if n else f.parent.name}: {d.group(1).strip() if d else ''}"
+        if f.parent.name == "ask-claude-new-guide":
+            last = line
+        else:
+            rows.append(line)
+    return "\n".join(rows[-40:] + ([last] if last else []))
+
+
+def guide_cli(*args: str) -> str:
+    """new-model의 guide_server.py를 명령으로 부른다(--pending / --result). 실패하면 빈 문자열."""
+    py, srv = CONFIG.get("guide_python"), CONFIG.get("guide_server")
+    if not (py and srv and Path(py).exists() and Path(srv).exists()):
+        return ""
+    try:
+        r = subprocess.run([py, "-X", "utf8", srv, *args], capture_output=True, text=True, encoding="utf-8",
+                           timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return (r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("guide_server %s failed: %s", args[:1], e)
+        return ""
 
 
 # ── UI: tray icon + status bubble ────────────────────────────────────────────────────────────
