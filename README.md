@@ -128,7 +128,8 @@ bash linux/install.sh
 .venv/bin/python hermes_voice.py
 ```
 - **F8 / "Hey Hermes"**: X11에서는 그대로. **Wayland**에서는 전역 단축키를 잡을 수 없어서, 데스크톱 설정 › 키보드 단축키에
-  `…/.venv/bin/python …/hermes_voice.py --toggle`을 F8로 등록하면 같은 동작
+  `…/.venv/bin/python …/hermes_voice_ctl.py toggle`을 F8로 등록하면 같은 동작 (표준 라이브러리만 써서 누르면 ~50ms에 반응.
+  `hermes_voice.py --toggle`도 되지만 앱 전체를 불러오느라 ~0.5초)
 - **화면 없이 (SSH·서버)**: 자동으로 헤드리스 모드 — 트레이·말풍선 없이 대화 내용이 터미널에 찍히고, **Enter = F8**.
   `--headless`로 강제할 수도 있음
 - 마이크는 시스템 기본 입력 장치 (폰 마이크를 쓰려면 PipeWire/PulseAudio에서 기본 입력으로 지정)
@@ -146,3 +147,22 @@ bash linux/install.sh
 - 깨우기 단어 모델(`hey_hermes.tflite`)을 못 찾으면 깨우기 단어만 꺼지고 F8 / Enter / `--toggle`로는 쓸 수 있음
 - Strata 켜고 끄기(`Strata_Control.ps1`)는 윈도우 전용 — 리눅스에서는 `strata_control_cmd`를 주지 않으면 그 명령만 안 됨
 - `live_test.py`, `degenerate_check.py`, `close_check.py`, `approval_check.py` 같은 윈도우 실기 점검 스크립트는 윈도우용 그대로
+
+### Omarchy (Arch + Hyprland)
+`bash linux/install.sh`가 Omarchy를 알아보고 알아서 맞춰 준다 (`linux/omarchy_setup.sh`, 다시 실행해도 안전).
+- **패키지**: `tk portaudio ffmpeg libayatana-appindicator` (나머지 — python-gobject, playerctl, wireplumber, grim, uwsm,
+  noto-fonts-cjk — 는 Omarchy에 이미 있음). 파이썬은 시스템 파이썬(3.14) 그대로, 모든 패키지에 휠이 있음
+- **F8 = 말하기 시작/끊기**: Hyprland 단축키로 등록 (`hermes_voice_ctl.py toggle`). Omarchy 기본 설정에서 F8은 비어 있음
+  (F9는 voxtype 받아쓰기). 이미 다른 데 쓰고 있으면 `unbind`를 넣고 알려 줌. 다른 키: `HERMES_VOICE_KEY=F7 bash linux/omarchy_setup.sh`
+- **자동 시작**: `exec-once = uwsm-app -- …` (Omarchy 방식). Walker에서 "Hermes Voice"로도 실행됨
+- **설정은 전부 `~/.config/hypr/hermes-voice.conf` 한 파일** (`~/.config/hypr/hyprland.conf`에 `source` 한 줄 추가).
+  지우려면 그 파일과 `source` 줄만 지우면 됨. `omarchy refresh`에도 안 지워짐
+- **트레이 아이콘**: Waybar 트레이 (오른쪽 위 펼치기 화살표 안). Wayland 바는 StatusNotifier만 보여서 AppIndicator 백엔드를 자동 선택
+- **말풍선**: XWayland 창이라 Hyprland가 타일링하지 않고 그대로 뜸. Omarchy의 `force_zero_scaling` 때문에 HiDPI 화면에서
+  작게 나오던 것을 모니터 배율만큼 키우고, 포커스된 모니터의 Waybar 아래 영역 모서리에 놓음 (`config.json`의 `"ui_scale"`로 직접 지정 가능).
+  글꼴은 Noto Sans CJK KR. 설정 창은 떠 있는 창(float)으로 뜸
+- **창 조작**: 앱 열기는 `uwsm-app`으로, 창 찾기·앞으로 가져오기·닫기·유튜브 키(전체화면, 앞뒤 이동)·탭 닫기(Ctrl+W)는 `hyprctl`로.
+  Omarchy 웹앱(크로미움 `--app` 창, 예: YouTube)도 브라우저 창으로 인식
+- **Omarchy 앱 이름**: "터미널" → `xdg-terminal-exec`, "작업관리자" → btop, "설정" → Omarchy 메뉴, "스크린샷/캡처도구" →
+  `omarchy-capture-screenshot`, "메모장" → 텍스트 편집기가 없으면 `omarchy-launch-editor`
+- **마이크**: Omarchy 오디오 설정(wiremix)에서 기본 입력을 고르면 그걸 씀

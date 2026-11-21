@@ -7,11 +7,13 @@ the same way.
   python3 pc_helper_linux.py -Mode shorts | channel | size | games | apps | find | sysinfo | topmem | tabs | screenshot
 
 Websites, YouTube channels and Steam games reuse list_installed.py (the Windows helper); apps come from the
-desktop's .desktop entries; windows are found and closed with wmctrl / xdotool (X11).
+desktop's .desktop entries; windows are found, focused and closed with hyprctl on Hyprland (Omarchy) and with
+wmctrl / xdotool on X11. On Omarchy apps start through uwsm-app, like Omarchy's own launchers.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -44,9 +46,27 @@ def _run(args: list[str], timeout: float = 10) -> str:
         return ""
 
 
+HYPRLAND = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and shutil.which("hyprctl") is not None
+
+
+def hypr(*args: str) -> str:
+    return _run(["hyprctl", *args], timeout=5)
+
+
 def windows() -> list[dict]:
-    """Top-level windows: [{id, pid, cls, title}] via wmctrl (X11). Empty on Wayland without XWayland tools."""
+    """Top-level windows: [{id, pid, cls, title, at, size}], most recently focused first on Hyprland (hyprctl),
+    via wmctrl on X11. Empty when neither is available."""
     out = []
+    if HYPRLAND:
+        try:
+            clients = json.loads(hypr("-j", "clients") or "[]")
+        except ValueError:
+            clients = []
+        for c in sorted(clients, key=lambda c: c.get("focusHistoryID", 99)):
+            if c.get("mapped", True):
+                out.append({"id": c["address"], "pid": c.get("pid", 0), "cls": (c.get("class") or "").lower(),
+                            "title": c.get("title") or "", "at": c.get("at"), "size": c.get("size")})
+        return out
     if shutil.which("wmctrl"):
         for line in _run(["wmctrl", "-lpx"]).splitlines():
             parts = line.split(None, 5)
@@ -57,6 +77,8 @@ def windows() -> list[dict]:
 
 
 def activate(win_id: str) -> bool:
+    if HYPRLAND:
+        return "ok" in hypr("dispatch", "focuswindow", f"address:{win_id}").lower()
     if shutil.which("wmctrl"):
         return subprocess.run(["wmctrl", "-ia", win_id], capture_output=True).returncode == 0
     if shutil.which("xdotool"):
@@ -75,7 +97,7 @@ def _open_web(url: str) -> None:
         time.sleep(0.3)
         wins = [w for w in windows() if BROWSER_CLASSES.search(w["cls"])]
         if wins:
-            activate(wins[-1]["id"])
+            activate(wins[0 if HYPRLAND else -1]["id"])        # hyprctl: most recent first; wmctrl: stacking
             return
 
 
@@ -117,7 +139,7 @@ if not hasattr(os, "startfile"):
 BUILTIN = [
     (["메모장", "노트패드", "notepad", "메모", "텍스트편집기", "texteditor"],
      ["org.gnome.TextEditor", "gnome-text-editor", "org.gnome.gedit", "gedit", "org.kde.kate", "kate", "kwrite",
-      "mousepad", "xed", "pluma"]),
+      "mousepad", "xed", "pluma", "omarchy-launch-editor"]),
     (["계산기", "calculator", "calc"], ["org.gnome.Calculator", "gnome-calculator", "org.kde.kcalc", "kcalc",
                                        "galculator", "mate-calc"]),
     (["그림판", "paint", "페인트"], ["com.github.PintaProject.Pinta", "pinta", "org.kde.kolourpaint", "kolourpaint",
@@ -125,14 +147,16 @@ BUILTIN = [
     (["파일탐색기", "탐색기", "파일관리자", "파일", "explorer", "내pc", "내컴퓨터", "files"],
      ["org.gnome.Nautilus", "nautilus", "org.kde.dolphin", "dolphin", "thunar", "nemo", "pcmanfm", "caja"]),
     (["설정", "시스템설정", "settings"], ["org.gnome.Settings", "gnome-control-center", "systemsettings",
-                                       "xfce4-settings-manager", "cinnamon-settings"]),
+                                       "xfce4-settings-manager", "cinnamon-settings", "omarchy-menu"]),
     (["작업관리자", "시스템모니터", "taskmanager"], ["org.gnome.SystemMonitor", "gnome-system-monitor",
                                               "org.kde.plasma-systemmonitor", "plasma-systemmonitor",
-                                              "xfce4-taskmanager", "mate-system-monitor"]),
-    (["터미널", "terminal", "콘솔"], ["org.gnome.Console", "kgx", "org.gnome.Terminal", "gnome-terminal",
+                                              "xfce4-taskmanager", "mate-system-monitor",
+                                              "omarchy-launch-or-focus-tui btop"]),
+    (["터미널", "terminal", "콘솔"], ["xdg-terminal-exec", "org.gnome.Console", "kgx", "org.gnome.Terminal", "gnome-terminal",
                                    "org.kde.konsole", "konsole", "xfce4-terminal", "x-terminal-emulator"]),
     (["캡처도구", "캡쳐도구", "스크린샷", "snippingtool"], ["org.gnome.Screenshot", "gnome-screenshot",
-                                                   "org.kde.spectacle", "spectacle", "flameshot"]),
+                                                   "org.kde.spectacle", "spectacle", "flameshot",
+                                                   "omarchy-capture-screenshot"]),
 ]
 
 
@@ -171,7 +195,8 @@ def desktop_apps() -> list[dict]:
             name = fields.get("Name[ko]") or fields.get("Name") or did
             names = {fields.get("Name", ""), fields.get("Name[ko]", ""), fields.get("GenericName[ko]", ""), did,
                      did.split(".")[-1]}
-            apps.append({"id": did, "name": name, "names": [n for n in names if n], "exec": fields["Exec"]})
+            apps.append({"id": did, "name": name, "names": [n for n in names if n], "exec": fields["Exec"],
+                         "desktop": True})
     return sorted(apps, key=lambda a: a["name"].lower())
 
 
@@ -181,6 +206,15 @@ def _exec_args(exec_line: str) -> list[str]:
 
 
 def start_app(app: dict) -> None:
+    if shutil.which("uwsm-app"):                       # Omarchy: apps run in their own systemd scope
+        target = f"{app['id']}.desktop" if app.get("desktop") else None
+        args = ["uwsm-app", "--", target] if target else ["uwsm-app", "--", *_exec_args(app["exec"])]
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+    if app.get("desktop") is False:
+        subprocess.Popen(_exec_args(app["exec"]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return
     if shutil.which("gtk-launch"):
         r = subprocess.run(["gtk-launch", app["id"]], capture_output=True, timeout=15)
         if r.returncode == 0:
@@ -197,8 +231,8 @@ def _candidates() -> list[tuple]:
     for names, ids in BUILTIN:
         hit = next((by_id[i.lower()] for i in ids if i.lower() in by_id), None)
         if hit is None:                                     # no .desktop entry: a bare command on PATH
-            cmd = next((i for i in ids if shutil.which(i)), None)
-            hit = {"id": cmd, "name": cmd, "exec": cmd} if cmd else None
+            cmd = next((i for i in ids if shutil.which(i.split()[0])), None)
+            hit = {"id": cmd.split()[0], "name": cmd.split()[0], "exec": cmd, "desktop": False} if cmd else None
         if hit:
             cands += [(f"{names[0]} ({hit['name']})", "app", hit, li._okey(n)) for n in names]
     for a in apps:
@@ -287,7 +321,9 @@ def close_app(query: str, dry_run: bool = False) -> int:
                 return 0
             activate(tabs[0]["id"])
             time.sleep(0.3)
-            if shutil.which("xdotool"):
+            if HYPRLAND:
+                hypr("dispatch", "sendshortcut", f"CTRL, W, address:{tabs[0]['id']}")
+            elif shutil.which("xdotool"):
                 subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+w"], capture_output=True)
             else:
                 print("탭을 닫으려면 xdotool이 필요해요.")
@@ -322,8 +358,11 @@ def close_app(query: str, dry_run: bool = False) -> int:
         if dry_run:
             print("[dry-run] 닫을 창: " + ", ".join(w["title"] for w in targets))
             return 0
-        for w in targets:
-            subprocess.run(["wmctrl", "-ic", w["id"]], capture_output=True)     # polite close, apps may ask to save
+        for w in targets:                                    # polite close, apps may ask to save
+            if HYPRLAND:
+                hypr("dispatch", "closewindow", f"address:{w['id']}")
+            else:
+                subprocess.run(["wmctrl", "-ic", w["id"]], capture_output=True)
         print(f"{raw} 창을 닫았어요.")
         return 0
     names = sorted(classes)
@@ -420,7 +459,12 @@ def screenshot(process: str = "") -> int:
     path = os.path.join(folder, time.strftime("shot-%Y%m%d-%H%M%S.png"))
     tools = [["grim", path], ["gnome-screenshot", "-f", path], ["spectacle", "-b", "-n", "-o", path],
              ["scrot", path], ["import", "-window", "root", path]]
-    if process and shutil.which("xdotool"):
+    if process and HYPRLAND and shutil.which("grim"):        # one window: grim with its geometry
+        w = next((x for x in windows() if process.lower() in x["cls"] or process.lower() in x["title"].lower()), None)
+        if w and w.get("at") and w.get("size"):
+            (x0, y0), (ww, hh) = w["at"], w["size"]
+            tools.insert(0, ["grim", "-g", f"{x0},{y0} {ww}x{hh}", path])
+    elif process and shutil.which("xdotool"):
         w = next((x for x in windows() if process.lower() in x["cls"] or process.lower() in x["title"].lower()), None)
         if w and shutil.which("import"):
             tools.insert(0, ["import", "-window", str(int(w["id"], 16)), path])

@@ -10,9 +10,13 @@ On Linux the same app runs with:
   one instance an abstract Unix socket, which also takes commands: `hermes_voice.py --toggle` from a desktop
                keyboard shortcut works where a global hotkey cannot be grabbed (Wayland)
   no display   headless mode: no tray / bubbles, conversation lines go to the terminal, Enter = F8
+  Hyprland     (Omarchy) windows are found / focused / closed and sent keys through hyprctl, F8 is a Hyprland
+               binding that runs `--toggle`, the tray is a StatusNotifier item in Waybar (AppIndicator), and the
+               Tk bubbles are scaled for XWayland's force_zero_scaling
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -25,6 +29,9 @@ from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
+IS_HYPRLAND = IS_LINUX and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+IS_WAYLAND = IS_LINUX and (bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE") == "wayland")
+IS_OMARCHY = IS_LINUX and (Path.home() / ".local" / "share" / "omarchy").is_dir()
 APP_DIR = Path(__file__).resolve().parent
 
 # subprocess flags: Windows only (POSIX Popen rejects non-zero creationflags)
@@ -311,8 +318,20 @@ def seek(seconds: int) -> bool:
     return _run(["playerctl", "position", f"{abs(seconds)}{'+' if seconds > 0 else '-'}"])
 
 
+_key_target: str | None = None          # Hyprland: the window send_keys() talks to
+
+
 def focus_youtube_window() -> bool:
-    """X11: put the browser window showing YouTube in front (xdotool)."""
+    """Put the browser window showing YouTube in front (Hyprland: hyprctl, X11: xdotool)."""
+    global _key_target
+    if IS_HYPRLAND:
+        win = next((c for c in hypr_clients() if "youtube" in c.get("title", "").lower()), None)
+        if not win:
+            return False
+        _key_target = win["address"]
+        hypr_dispatch("focuswindow", f"address:{_key_target}")
+        time.sleep(0.15)
+        return True
     if not _have("xdotool"):
         return False
     try:
@@ -327,6 +346,16 @@ def focus_youtube_window() -> bool:
 
 
 def send_keys(*keys: str, times: int = 1) -> bool:
+    """xdotool-style key names ('f', 'ctrl+w', 'Right'). Hyprland: sendshortcut to the focused YouTube window."""
+    if IS_HYPRLAND:
+        ok = True
+        for _ in range(max(1, times)):
+            for k in keys:
+                *mods, key = k.split("+")
+                ok &= hypr_dispatch("sendshortcut", f"{' '.join(m.upper() for m in mods)}, {key}, "
+                                                    f"{'address:' + _key_target if _key_target else 'activewindow'}")
+            time.sleep(0.03)
+        return ok
     if not _have("xdotool"):
         return False
     ok = True
@@ -351,3 +380,122 @@ def running_game() -> str | None:
         if m and not skip.search(m.group(1)):
             return m.group(1)
     return None
+
+
+# ── Hyprland (Omarchy) ───────────────────────────────────────────────────────────────────────────
+def hypr_json(*args: str):
+    try:
+        r = subprocess.run(["hyprctl", "-j", *args], capture_output=True, text=True, timeout=5)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def hypr_dispatch(*args: str) -> bool:
+    try:
+        r = subprocess.run(["hyprctl", "dispatch", *args], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0 and "ok" in r.stdout.lower()
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def hypr_clients() -> list[dict]:
+    """Mapped windows, most recently focused first."""
+    cl = [c for c in (hypr_json("clients") or []) if c.get("mapped", True)]
+    return sorted(cl, key=lambda c: c.get("focusHistoryID", 99))
+
+
+def hypr_monitor() -> dict | None:
+    mons = hypr_json("monitors") or []
+    return next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+
+
+_scale_cache: list = []
+
+
+def ui_scale(cfg: dict | None = None) -> float:
+    """Tk scale factor. Omarchy sets xwayland force_zero_scaling, so on a 2x screen an XWayland window drawn at 1x
+    is half size: scale it ourselves by the focused monitor's factor. Config 'ui_scale' overrides."""
+    if cfg and cfg.get("ui_scale"):
+        return float(cfg["ui_scale"])
+    if not IS_HYPRLAND:
+        return 1.0
+    if not _scale_cache:
+        opt = hypr_json("getoption", "xwayland:force_zero_scaling") or {}
+        mon = hypr_monitor() or {}
+        _scale_cache.append(float(mon.get("scale", 1.0)) if opt.get("int") else 1.0)
+    return _scale_cache[0]
+
+
+def screen_area(root) -> tuple[int, int, int, int]:
+    """(x, y, w, h) where the bubbles may go, in the toolkit's coordinates. Hyprland: the focused monitor minus
+    Waybar's reserved strip (XWayland coordinates: pixels with force_zero_scaling, else logical)."""
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    if not IS_HYPRLAND:
+        return 0, 0, sw, sh
+    mon = hypr_monitor()
+    if not mon:
+        return 0, 0, sw, sh
+    k = ui_scale() if ui_scale() != 1.0 else 1.0                 # zero scaling: XWayland works in pixels
+    lw, lh = mon["width"] / mon.get("scale", 1), mon["height"] / mon.get("scale", 1)
+    x, y, w, h = mon.get("x", 0) * k, mon.get("y", 0) * k, lw * k, lh * k
+    res = mon.get("reserved") or [0, 0, 0, 0]                    # left, top, right, bottom (Waybar on top)
+    x, y = x + res[0] * k, y + res[1] * k
+    w, h = w - (res[0] + res[2]) * k, h - (res[1] + res[3]) * k
+    if x + w > sw + 1 or y + h > sh + 1:                         # coordinates did not line up: whole screen
+        return 0, 0, sw, sh
+    return int(x), int(y), int(w), int(h)
+
+
+_FONT: list[str] = []
+
+
+def ui_font() -> str:
+    """A font with Hangul: Malgun Gothic on Windows, Noto Sans CJK KR (Omarchy ships it) / Nanum on Linux."""
+    if IS_WIN:
+        return "Malgun Gothic"
+    if not _FONT:
+        fams = set()
+        if _have("fc-list"):
+            try:
+                out = subprocess.run(["fc-list", ":lang=ko", "family"], capture_output=True, text=True, timeout=10).stdout
+                fams = {f.strip() for line in out.splitlines() for f in line.split(",")}
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        pick = next((f for f in ("Noto Sans CJK KR", "Noto Sans KR", "NanumGothic", "NanumBarunGothic",
+                                 "Source Han Sans KR", "UnDotum", "Baekmuk Gulim") if f in fams),
+                    sorted(fams)[0] if fams else "TkDefaultFont")
+        _FONT.append(pick)
+    return _FONT[0]
+
+
+def apply_tk_scale(root, cfg: dict | None = None) -> float:
+    s = ui_scale(cfg)
+    if s != 1.0:
+        try:
+            root.tk.call("tk", "scaling", float(root.tk.call("tk", "scaling")) * s)
+        except Exception:
+            pass
+    return s
+
+
+def pick_tray_backend() -> None:
+    """Waybar (Omarchy) and most Wayland bars only show StatusNotifier items: make pystray use AppIndicator when the
+    distro's PyGObject + libayatana-appindicator are there. Call before importing pystray."""
+    if IS_WIN or os.environ.get("PYSTRAY_BACKEND") or not IS_WAYLAND:
+        return
+    try:
+        import gi
+        try:
+            gi.require_version("AyatanaAppIndicator3", "0.1")
+        except ValueError:
+            gi.require_version("AppIndicator3", "0.1")
+        os.environ["PYSTRAY_BACKEND"] = "appindicator"
+    except Exception:
+        pass
+
+
+def hotkey_needs_compositor() -> bool:
+    """Wayland: a global hotkey can only come from the compositor (pynput under XWayland sees keys only while one of
+    our own windows has focus). The user binds `hermes_voice.py --toggle` (install_omarchy.sh does it for F8)."""
+    return IS_WAYLAND

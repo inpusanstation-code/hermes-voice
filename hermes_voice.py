@@ -39,6 +39,7 @@ from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures
 
 import platform_compat as pc
 # The tray and the global hotkey need a desktop session (X11 on Linux). Without one the app runs headless.
+pc.pick_tray_backend()                              # Wayland bars (Omarchy's Waybar): StatusNotifier tray
 try:
     import pystray
 except Exception:                                   # no display / no tray backend
@@ -4880,22 +4881,26 @@ class Bubble:
 
     def __init__(self, app: HermesVoice) -> None:
         self.app = app
-        self.root = tk.Tk()
+        self.root = tk.Tk(className="HermesVoice")
         self.root.withdraw()
+        self.FONT = pc.ui_font()                         # Malgun Gothic on Windows, a Hangul font on Linux
+        self.scale = pc.apply_tk_scale(self.root, CONFIG)   # Omarchy/Hyprland HiDPI (XWayland zero scaling)
+        if self.scale != 1.0:
+            self.W, self.GAP = int(self.W * self.scale), int(self.GAP * self.scale)
         self.panes: dict[str, dict] = {}
         for key, title in (("user", "🙂 나 — 👂 듣고 있어요"), ("app", STATE_LABEL[IDLE])):
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
             win.attributes("-topmost", True, "-alpha", 0.97)
             win.configure(bg=self.BG[key])
-            head = tk.Label(win, text=title, font=("Malgun Gothic", 11, "bold"), fg="white", bg=self.BG[key],
+            head = tk.Label(win, text=title, font=(self.FONT, 11, "bold"), fg="white", bg=self.BG[key],
                             anchor="w")
             head.pack(fill="x", padx=12, pady=(8, 2))
             # A scrolling text box, not a label: the label kept 3 lines of 300 chars and long answers were cut off.
             # The whole conversation stays (last 50 entries), newest at the bottom, mouse wheel scrolls back.
             frame = tk.Frame(win, bg=self.BG[key])
             frame.pack(fill="both", expand=True, padx=(12, 4), pady=(0, 8))
-            body = tk.Text(frame, font=("Malgun Gothic", 10), fg="#d6d9e0", bg=self.BG[key], wrap="word",
+            body = tk.Text(frame, font=(self.FONT, 10), fg="#d6d9e0", bg=self.BG[key], wrap="word",
                            height=1, width=1, borderwidth=0, highlightthickness=0, padx=0, pady=0, cursor="arrow",
                            insertwidth=0, selectbackground="#3a4250", spacing1=1, spacing3=4)
             # a thin bar in the bubble's own colours (the native Windows scrollbar was a bright grey block)
@@ -4915,10 +4920,10 @@ class Bubble:
         jwin.overrideredirect(True)
         jwin.attributes("-topmost", True, "-alpha", 0.97)
         jwin.configure(bg=self.JOB_BG)
-        jhead = tk.Label(jwin, text="⏳ 진행 중인 작업", font=("Malgun Gothic", 10, "bold"), fg="#e8e2ff",
+        jhead = tk.Label(jwin, text="⏳ 진행 중인 작업", font=(self.FONT, 10, "bold"), fg="#e8e2ff",
                          bg=self.JOB_BG, anchor="w")
         jhead.pack(fill="x", padx=12, pady=(7, 1))
-        jbody = tk.Label(jwin, text="", font=("Malgun Gothic", 9), fg="#cfc9e6", bg=self.JOB_BG, justify="left",
+        jbody = tk.Label(jwin, text="", font=(self.FONT, 9), fg="#cfc9e6", bg=self.JOB_BG, justify="left",
                          anchor="w", wraplength=self.W - 28)
         jbody.pack(fill="x", padx=12, pady=(0, 7))
         for w in (jwin, jhead, jbody):
@@ -4994,7 +4999,8 @@ class Bubble:
             self.place()
 
     def origin(self, hu: int, ha: int, hj: int = 0) -> tuple[int, int]:
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        ox, oy, sw, sh = pc.screen_area(self.root)       # Hyprland: the focused monitor below Waybar
+        m = int(16 * getattr(self, "scale", 1.0))
         total = (hj + self.GAP if hj else 0) + hu + self.GAP + ha
         if self.drag_xy:
             x, y = self.drag_xy
@@ -5002,9 +5008,12 @@ class Bubble:
             x, y = CONFIG["bubble_xy"]
         else:
             corner = CONFIG.get("bubble_corner") or "bottom-right"
-            x = 16 if "left" in corner else sw - self.W - 16
-            y = 16 if "top" in corner else sh - total - 64
-        return max(0, min(int(x), sw - self.W)), max(0, min(int(y), sh - total))   # never off-screen
+            x = ox + (m if "left" in corner else sw - self.W - m)
+            # 64 px kept free at the bottom for the Windows taskbar; Hyprland's area already excludes the bar
+            y = oy + (m if "top" in corner else sh - total - (m if pc.IS_HYPRLAND else 64))
+            return max(ox, min(int(x), ox + sw - self.W)), max(oy, min(int(y), oy + sh - total))
+        sw_all, sh_all = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        return max(0, min(int(x), sw_all - self.W)), max(0, min(int(y), sh_all - total))   # never off-screen
 
     def place(self) -> None:
         u, a, j = self.panes["user"]["win"], self.panes["app"]["win"], self.job["win"]
@@ -5261,6 +5270,11 @@ def run_headless(app: "HermesVoice") -> None:
 
 def start_hotkey(app: "HermesVoice"):
     """Global F8 (pynput). On Linux it needs X11; under Wayland bind `hermes_voice.py --toggle` to a key instead."""
+    if pc.hotkey_needs_compositor():
+        # Wayland (Omarchy/Hyprland): pynput would only see keys while our own window has focus. The compositor
+        # runs `hermes_voice.py --toggle` instead (install_omarchy.sh adds the F8 binding).
+        log.info("Wayland: hotkey comes from the compositor binding (`hermes_voice.py --toggle`)")
+        return None
     if keyboard is None:
         log.warning("global hotkey unavailable (pynput needs X11); use `hermes_voice.py --toggle`")
         return None

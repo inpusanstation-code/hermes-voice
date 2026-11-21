@@ -14,6 +14,8 @@ import sounddevice as sd
 
 import hermes_voice as hv
 
+FONT = hv.pc.ui_font()                  # Malgun Gothic on Windows, a Hangul font (Noto Sans CJK KR) on Linux
+
 CONFIG_PATH = hv.APP_DIR / "config.json"
 MEMORY_OPTIONS = [("매번 새 대화", 0), ("30분", 30), ("1시간", 60), ("3시간", 180), ("하루", 1440),
                   ("일주일", 10080), ("계속 (새 대화 하라고 할 때까지)", -1)]
@@ -61,13 +63,14 @@ class Panel:
     def __init__(self) -> None:
         self.file = load_file()
         self.cfg = {**hv.DEFAULTS, **self.file}
-        self.root = tk.Tk()
+        self.root = tk.Tk(className="HermesVoiceSettings")    # Hyprland window rule: float (install_omarchy.sh)
         self.root.title("Hermes Voice 설정")
-        self.root.geometry("560x760")
+        k = hv.pc.apply_tk_scale(self.root, hv.CONFIG)
+        self.root.geometry(f"{int(560 * k)}x{int(760 * k)}")
         self.root.resizable(False, False)
         style = ttk.Style()
-        style.configure(".", font=("Malgun Gothic", 10))
-        style.configure("Title.TLabel", font=("Malgun Gothic", 11, "bold"))
+        style.configure(".", font=(FONT, 10))
+        style.configure("Title.TLabel", font=(FONT, 11, "bold"))
         self.vars: dict[str, tk.Variable] = {}
         nb = ttk.Notebook(self.root)
         nb.pack(fill="both", expand=True, padx=10, pady=(10, 4))
@@ -92,7 +95,7 @@ class Panel:
         ttk.Label(f, text=label, width=16).pack(side="left")
         widget_fn(f).pack(side="left", fill="x", expand=True)
         if hint:
-            ttk.Label(parent, text=hint, foreground="#777", font=("Malgun Gothic", 8)).pack(anchor="w", padx=118)
+            ttk.Label(parent, text=hint, foreground="#777", font=(FONT, 8)).pack(anchor="w", padx=118)
 
     def scale(self, key: str, lo: float, hi: float, step: float, fmt: str = "{:.1f}", factor: float = 1.0):
         var = tk.DoubleVar(value=float(self.cfg[key]) * factor)
@@ -157,13 +160,13 @@ class Panel:
         ttk.Checkbutton(f, text="말하는 중에도 내 말로 끊기 (내 목소리·내용을 확인한 뒤에만)", variable=vb).pack(
             anchor="w", pady=(8, 0))
         ttk.Label(f, text="끄면 헤르메스가 말하는 동안 한 말은 끊지 않고, 답이 끝난 뒤 바로 처리해요",
-                  foreground="#777", font=("Malgun Gothic", 8)).pack(anchor="w", padx=22)
+                  foreground="#777", font=(FONT, 8)).pack(anchor="w", padx=22)
         smart = tk.BooleanVar(value=bool(self.cfg["smart_barge"]))
         self.vars["smart_barge"] = smart
         ttk.Checkbutton(f, text="끼어들면 상황 판단 ('응'→계속, '잠깐'→멈춤, 질문→멈추고 답)",
                         variable=smart).pack(anchor="w", pady=(8, 0))
         ttk.Label(f, text="끄면 무슨 말이든 끼어들면 바로 멈춰요", foreground="#777",
-                  font=("Malgun Gothic", 8)).pack(anchor="w", padx=22)
+                  font=(FONT, 8)).pack(anchor="w", padx=22)
         spk = tk.BooleanVar(value=bool(self.cfg["speaker_id_enabled"]))
         self.vars["speaker_id_enabled"] = spk
         enrolled = (hv.APP_DIR / "speaker_profile.json").exists()
@@ -176,7 +179,7 @@ class Panel:
         self.vars["vad_enabled"] = vad
         ttk.Checkbutton(f, text="말소리만 듣기 (VAD: TV 음악·효과음·웃음소리 무시)", variable=vad).pack(anchor="w", pady=(8, 0))
         ttk.Label(f, text="사람 말소리가 아닌 큰 소리는 말 시작·끝으로 치지 않아요. TV 속 대사는 위의 목소리 구별이 걸러요",
-                  foreground="#777", font=("Malgun Gothic", 8)).pack(anchor="w", padx=22)
+                  foreground="#777", font=(FONT, 8)).pack(anchor="w", padx=22)
 
     def tab_conversation(self, nb) -> None:
         f = self.tab(nb, "대화")
@@ -195,11 +198,11 @@ class Panel:
         self.vars["step_up_enabled"] = step
         ttk.Checkbutton(f, text="어려운 일은 상위 모델로 넘기기 (하이쿠 → 소네트 → 오퍼스)", variable=step).pack(anchor="w", pady=(6, 0))
         ttk.Label(f, text="코드·여러 단계 문제·깊은 분석, 실패했을 때, '아니 그게 아니라' 하고 되물을 때 한 단계 위 모델이 처리해요",
-                  foreground="#777", font=("Malgun Gothic", 8)).pack(anchor="w", padx=22)
+                  foreground="#777", font=(FONT, 8)).pack(anchor="w", padx=22)
         ttk.Button(f, text="지금 새 대화로 시작 (이전 대화 잊기)", command=self.new_conversation).pack(anchor="w", pady=10)
         ttk.Label(f, text="이름·취향 같은 중요한 사실은 헤르메스 장기 메모리에 따로 남아서, 새 대화에서도 기억해요.\n"
                           "대화가 아주 길어지면 앞부분은 요약돼서 이어져요.",
-                  foreground="#777", font=("Malgun Gothic", 8), justify="left").pack(anchor="w")
+                  foreground="#777", font=(FONT, 8), justify="left").pack(anchor="w")
 
     def tab_fillers(self, nb) -> None:
         f = self.tab(nb, "진행 멘트")
@@ -222,7 +225,7 @@ class Panel:
         self.row(f, "권한", self.combo(self.perm_var, [label for label, _ in PERMISSIONS], 16),
                  "확인 후 실행: 바꾸기 전에 물어봄 / 알아서: 묻지 않고 수정·실행")
         ttk.Label(f, text="디스코드의 헤르메스도 같은 기본값을 써요.", foreground="#777",
-                  font=("Malgun Gothic", 8)).pack(anchor="w", pady=8)
+                  font=(FONT, 8)).pack(anchor="w", pady=8)
 
     # ── actions ──
     def chosen_voice(self) -> tuple[str, str, str]:
