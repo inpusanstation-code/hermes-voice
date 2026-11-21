@@ -209,7 +209,7 @@ DEFAULTS = {
     # pauses our voice on mere sound any more (that was the volume going up and down).
     "duplex_input": True,
     "duplex_echo_margin": 1.5,      # while we play, a phrase must start this much above our estimated echo
-    "bubble_corner": "bottom-right",   # bottom-right | bottom-left | top-right | top-left | custom (dragged)
+    "bubble_corner": "right-center",   # bottom-right | bottom-left | top-right | top-left | left-center | right-center | custom (dragged)
     "bubble_xy": None,              # top-left of the bubbles after dragging them
     "playback_tail_sec": 0.9,       # our voice keeps coming out of the TV this long after the last sample is written
     "smart_barge": True,            # judge what the user said over us: backchannel -> keep talking,
@@ -5024,10 +5024,13 @@ class Bubble:
         elif CONFIG.get("bubble_corner") == "custom" and CONFIG.get("bubble_xy"):
             x, y = CONFIG["bubble_xy"]
         else:
-            corner = CONFIG.get("bubble_corner") or "bottom-right"
+            corner = CONFIG.get("bubble_corner") or "right-center"
             x = ox + (m if "left" in corner else sw - self.W - m)
             # 64 px kept free at the bottom for the Windows taskbar; Hyprland's area already excludes the bar
-            y = oy + (m if "top" in corner else sh - total - (m if pc.IS_HYPRLAND else 64))
+            if corner.endswith("center"):
+                y = oy + (sh - total) // 2
+            else:
+                y = oy + (m if "top" in corner else sh - total - (m if pc.IS_HYPRLAND else 64))
             return max(ox, min(int(x), ox + sw - self.W)), max(oy, min(int(y), oy + sh - total))
         sw_all, sh_all = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         return max(0, min(int(x), sw_all - self.W)), max(0, min(int(y), sh_all - total))   # never off-screen
@@ -5366,8 +5369,8 @@ def main() -> None:
         if not bubble.enabled:
             bubble.root.after(0, lambda: bubble.show(False))
 
-    corners = [("오른쪽 아래", "bottom-right"), ("왼쪽 아래", "bottom-left"), ("오른쪽 위", "top-right"),
-               ("왼쪽 위", "top-left")]
+    corners = [("오른쪽 가운데", "right-center"), ("오른쪽 아래", "bottom-right"), ("왼쪽 아래", "bottom-left"), ("오른쪽 위", "top-right"),
+               ("왼쪽 위", "top-left"), ("왼쪽 가운데", "left-center")]
     position_menu = pystray.Menu(
         *[pystray.MenuItem(label, (lambda c: lambda _i, _it: bubble.set_corner(c))(c),
                            checked=(lambda c: lambda _i: CONFIG.get("bubble_corner") == c)(c), radio=True)

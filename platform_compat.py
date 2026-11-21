@@ -246,11 +246,24 @@ def whisper_size(model: str, cfg: dict) -> str:
     return cfg.get("linux_asr_model") or "small"
 
 
+def _load_16k(path: str):
+    """Our own WAVs as a 16 kHz float32 mono array. faster-whisper's file path goes through PyAV, and
+    faster-whisper 1.2.1 passes av.open(metadata_errors=...) which PyAV 19 removed (TypeError on every phrase)."""
+    import numpy as np
+    import soundfile as sf
+    audio, rate = sf.read(path, dtype="float32", always_2d=True)
+    audio = audio.mean(axis=1)
+    if rate != 16000:
+        n = int(round(len(audio) * 16000 / rate))
+        audio = np.interp(np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio).astype(np.float32)
+    return audio
+
+
 def linux_transcribe(path: str, model: str, cfg: dict) -> str:
     """Same contract as the hex CLI: text, or RuntimeError('no speech') when nothing was said."""
     size = whisper_size(model, cfg)
     wm = _whisper_model(size, cfg)
-    segments, _info = wm.transcribe(path, language=cfg.get("language", "ko"), beam_size=int(cfg.get("linux_asr_beam", 1)),
+    segments, _info = wm.transcribe(_load_16k(path), language=cfg.get("language", "ko"), beam_size=int(cfg.get("linux_asr_beam", 1)),
                                     vad_filter=False, condition_on_previous_text=False,
                                     initial_prompt=cfg.get("linux_asr_prompt") or None)
     parts = []
