@@ -100,3 +100,49 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 
 ## 밤마다 스스로 개선 (`self_improve.py`)
 새벽 3~6시, 15분 이상 대화가 없을 때 하루 한 번: 그날 문장을 Whisper로 다시 받아 적어 반복되는 오인식을 고침 규칙으로(`learned/asr_fixes.json`), 사용자/TV 시험 세트로 목소리 구별 학습·기준 조정(나빠지면 적용 안 함). 백업은 `learned/backups`. 말로: "지금 학습해", "어젯밤 뭐 고쳤어", "학습한 거 되돌려". 수동: `python self_improve.py --dry-run | --run | --report | --rollback`.
+
+## 리눅스에서 실행 (Linux 버전)
+같은 코드가 리눅스에서도 돈다. 윈도우 전용 부분은 `platform_compat.py`가 바꿔 끼운다 (윈도우에서는 예전과 똑같이 동작).
+
+| 기능 | 윈도우 | 리눅스 |
+|---|---|---|
+| 음성 인식 | hex 앱 (Qwen3-ASR) | **faster-whisper** (CPU, 앱 안에서 실행). 1차 `small`, 명령어 재확인은 `large-v3-turbo` |
+| 영상 재생/일시정지·다음·이전·앞뒤 이동 | 미디어 키 | `playerctl` (MPRIS: 크롬·파이어폭스의 유튜브, mpv, 스포티파이 …) |
+| 컴퓨터 볼륨·음소거 | 볼륨 키 | `wpctl` (PipeWire) 또는 `pactl` (PulseAudio) |
+| 전체화면 등 유튜브 키 | user32 | `xdotool` (X11) |
+| 앱·게임·사이트 열기/닫기 | `pc_helper.ps1` | `hermes_workspace/pc_helper_linux.py` — **같은 `-Mode`/`-Name` 인자**. 앱은 `.desktop` 항목(메모장→텍스트 편집기, 계산기, 파일 탐색기, 터미널 … 한국어 이름 그대로), 게임은 Steam(Proton 포함), 창 닫기는 `wmctrl` |
+| 게임 실행 감지 | PowerShell | `/proc`에서 `steamapps/common/…` 프로세스 |
+| 한 번만 실행 | 뮤텍스 | Unix 소켓 (`hermes_voice.py --toggle` / `--stop`으로 실행 중인 앱에 명령) |
+| 트레이·말풍선 | pystray·tkinter | 그대로 (GNOME은 AppIndicator 확장 필요) |
+| Hermes 폴더 | `%LOCALAPPDATA%\hermes` | `~/.hermes` (또는 `HERMES_HOME`) |
+
+**설치**
+```bash
+bash linux/install.sh
+```
+시스템 패키지(tk, portaudio, ffmpeg, playerctl, xdotool, wmctrl, AppIndicator) → `.venv` → `requirements-linux.txt` →
+`~/Documents/Hermes_Workspace`에 PC 도우미 복사 → 로그인 시 자동 시작(`~/.config/autostart`)까지 해 준다.
+
+**실행**
+```bash
+.venv/bin/python hermes_voice.py
+```
+- **F8 / "Hey Hermes"**: X11에서는 그대로. **Wayland**에서는 전역 단축키를 잡을 수 없어서, 데스크톱 설정 › 키보드 단축키에
+  `…/.venv/bin/python …/hermes_voice.py --toggle`을 F8로 등록하면 같은 동작
+- **화면 없이 (SSH·서버)**: 자동으로 헤드리스 모드 — 트레이·말풍선 없이 대화 내용이 터미널에 찍히고, **Enter = F8**.
+  `--headless`로 강제할 수도 있음
+- 마이크는 시스템 기본 입력 장치 (폰 마이크를 쓰려면 PipeWire/PulseAudio에서 기본 입력으로 지정)
+- 처음 실행할 때 Whisper·Supertonic·Silero 모델을 내려받음 (Hugging Face·GitHub 접속 필요)
+
+**`config.json`의 리눅스 전용 설정 (선택)**
+```json
+{"linux_asr_model": "small", "linux_asr_model_second": "large-v3-turbo",
+ "linux_asr_device": "cpu", "linux_asr_compute_type": "int8"}
+```
+- `linux_asr_model`: 1차 인식 (빠름 `base`/`small`, 정확 `medium`/`large-v3-turbo`), `linux_asr_model_second`: 명령어 재확인용
+- NVIDIA GPU가 있으면 `"linux_asr_device": "cuda"`, `"linux_asr_compute_type": "float16"`
+- `wake_model`: Hermes가 `~/.hermes`가 아닌 곳에 있을 때 `hey_hermes.tflite` 경로
+- `strata_control_cmd`: 예 `["/path/strata_ctl.sh"]` — 마지막 인자로 `on|off|status|auto`를 받고, 상태면 `running=yes`를 출력하는 스크립트
+- 깨우기 단어 모델(`hey_hermes.tflite`)을 못 찾으면 깨우기 단어만 꺼지고 F8 / Enter / `--toggle`로는 쓸 수 있음
+- Strata 켜고 끄기(`Strata_Control.ps1`)는 윈도우 전용 — 리눅스에서는 `strata_control_cmd`를 주지 않으면 그 명령만 안 됨
+- `live_test.py`, `degenerate_check.py`, `close_check.py`, `approval_check.py` 같은 윈도우 실기 점검 스크립트는 윈도우용 그대로

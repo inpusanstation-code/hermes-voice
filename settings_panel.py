@@ -6,6 +6,7 @@ The running app watches config.json and applies changes within ~2 s; only the ho
 import json
 import subprocess
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -243,7 +244,7 @@ class Panel:
                 sd.play(pcm, hv.TTS_RATE, blocking=True)
                 self.root.after(0, lambda: self.status.config(text=""))
             except Exception as exc:
-                self.root.after(0, lambda: self.status.config(text=f"미리 듣기 실패: {exc}", foreground="#a33"))
+                self.root.after(0, lambda e=exc: self.status.config(text=f"미리 듣기 실패: {e}", foreground="#a33"))
         threading.Thread(target=run, daemon=True).start()
 
     def values(self) -> dict:
@@ -303,6 +304,13 @@ class Panel:
         self.status.config(text="다음에 부르면 새 대화로 시작해요.", foreground="#2a7a2a")
 
     def restart_app(self) -> None:
+        if not hv.pc.IS_WIN:                        # Linux: ask the running app to quit, then start it again
+            hv.pc.send_command("quit")
+            time.sleep(1)
+            hv.pc.spawn_detached([str(hv.pc.venv_python(gui=True)), str(hv.APP_DIR / "hermes_voice.py")],
+                                 cwd=str(hv.APP_DIR))
+            self.status.config(text="앱을 다시 시작했어요.", foreground="#2a7a2a")
+            return
         ps = (r"Get-CimInstance Win32_Process | ? { $_.CommandLine -match 'hermes_voice.py' -and "
               r"$_.Name -eq 'pythonw.exe' } | % { Stop-Process -Id $_.ProcessId -Force }; Start-Sleep 1; "
               f"Start-Process wscript.exe -ArgumentList '\"{hv.APP_DIR / 'HermesVoice.vbs'}\"'")

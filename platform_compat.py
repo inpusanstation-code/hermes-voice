@@ -1,0 +1,353 @@
+"""Windows / Linux differences in one place.
+
+On Windows everything behaves as before (hex for ASR, PowerShell helpers, user32 keys, a named mutex).
+On Linux the same app runs with:
+  ASR          faster-whisper on the CPU (hex is a Windows app)
+  media keys   playerctl (MPRIS: browsers, mpv, Spotify ...), volume/mute via wpctl or pactl
+  YouTube keys xdotool (X11): focus the YouTube window, send f / j / l / arrows
+  open files   xdg-open
+  PC helper    hermes_workspace/pc_helper_linux.py (same -Mode/-Name arguments as pc_helper.ps1)
+  one instance an abstract Unix socket, which also takes commands: `hermes_voice.py --toggle` from a desktop
+               keyboard shortcut works where a global hotkey cannot be grabbed (Wayland)
+  no display   headless mode: no tray / bubbles, conversation lines go to the terminal, Enter = F8
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+IS_WIN = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
+APP_DIR = Path(__file__).resolve().parent
+
+# subprocess flags: Windows only (POSIX Popen rejects non-zero creationflags)
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
+DETACHED = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW) if IS_WIN else 0
+
+
+# ── paths ────────────────────────────────────────────────────────────────────────────────────────
+def hermes_home() -> Path:
+    if os.environ.get("HERMES_HOME"):
+        return Path(os.environ["HERMES_HOME"])
+    if IS_WIN:
+        return Path(os.environ["LOCALAPPDATA"]) / "hermes"
+    return Path.home() / ".hermes"
+
+
+def hex_root() -> Path:
+    return Path(os.environ.get("APPDATA", str(Path.home() / ".config"))) / "hex"
+
+
+def workspace() -> Path:
+    """Hermes_Workspace: notes and the PC helper scripts Hermes calls."""
+    if os.environ.get("HERMES_WORKSPACE"):
+        return Path(os.environ["HERMES_WORKSPACE"])
+    return Path.home() / "Documents" / "Hermes_Workspace"
+
+
+def venv_python(gui: bool = False) -> Path:
+    """This app's own venv interpreter (pythonw on Windows for no console)."""
+    if IS_WIN:
+        p = APP_DIR / ".venv" / "Scripts" / ("pythonw.exe" if gui else "python.exe")
+    else:
+        p = APP_DIR / ".venv" / "bin" / "python"
+    return p if p.exists() else Path(sys.executable)
+
+
+VENV_PY_GLOB = "venv/Scripts/python.exe" if IS_WIN else "venv/bin/python"
+
+
+def ffmpeg(hermes: Path) -> str:
+    bundled = hermes / "tools" / "ffmpeg-9.0.1-win32-x64" / "bin" / "ffmpeg.exe"
+    if IS_WIN and bundled.exists():
+        return str(bundled)
+    return shutil.which("ffmpeg") or str(bundled)
+
+
+def hermes_tool_python(hermes: Path) -> str:
+    """Python that runs Hermes' helper scripts (escalate.py): Hermes' bundled one on Windows."""
+    if IS_WIN:
+        return str(hermes / "tools" / "python-3.14.7+20260901-win32-x64" / "python.exe")
+    return shutil.which("python3") or sys.executable
+
+
+def pc_helper_command() -> list[str]:
+    """argv prefix for the PC helper; append ['-Mode', mode, '-Name', name]."""
+    if IS_WIN:
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(workspace() / "pc_helper.ps1")]
+    script = workspace() / "pc_helper_linux.py"
+    if not script.exists():
+        script = APP_DIR / "hermes_workspace" / "pc_helper_linux.py"
+    return [shutil.which("python3") or sys.executable, str(script)]
+
+
+def pc_helper_shell() -> str:
+    """The same command as one line for Hermes' terminal tool (quoted for its shell)."""
+    if IS_WIN:
+        return (f'powershell -NoProfile -ExecutionPolicy Bypass -File '
+                f'"{(workspace() / "pc_helper.ps1").as_posix()}"')
+    return " ".join(f'"{a}"' if " " in a else a for a in pc_helper_command())
+
+
+def open_path(target) -> None:
+    """os.startfile on Windows, xdg-open elsewhere (files, folders, URLs, steam:// links)."""
+    if IS_WIN:
+        os.startfile(target)                                  # noqa: windows only
+        return
+    opener = shutil.which("xdg-open") or shutil.which("gio")
+    if not opener:
+        raise OSError("xdg-open not found")
+    args = [opener, "open", str(target)] if opener.endswith("gio") else [opener, str(target)]
+    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def spawn_detached(args: list[str], cwd: str | None = None, env: dict | None = None) -> subprocess.Popen:
+    if IS_WIN:
+        last = None
+        for flags in (0x00000008 | 0x00000200 | 0x01000000, 0x00000008 | 0x00000200):   # detached (+breakaway)
+            try:
+                return subprocess.Popen(args, cwd=cwd, env=env, creationflags=flags, close_fds=True)
+            except OSError as exc:
+                last = exc
+        raise last
+    return subprocess.Popen(args, cwd=cwd, env=env, close_fds=True, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def spawn_low_priority(args: list[str], cwd: str | None = None) -> subprocess.Popen:
+    """Background job (nightly self-improvement) that must not slow the voice app."""
+    if IS_WIN:
+        return subprocess.Popen(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=0x08000000 | 0x00004000)   # no window, below-normal priority
+    return subprocess.Popen(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            preexec_fn=lambda: os.nice(10))
+
+
+def has_display() -> bool:
+    if IS_WIN:
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+# ── one instance + control socket (Linux) ────────────────────────────────────────────────────────
+_SOCK_NAME = "\0hermes-voice-bridge"
+_instance_sock: socket.socket | None = None
+
+
+def single_instance(restart: bool) -> bool:
+    """Own the app's single-instance lock. A restart waits up to 15 s for the old instance to exit."""
+    global _instance_sock
+    wait_until = time.time() + (15 if restart else 0)
+    if IS_WIN:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        while True:
+            handle = k32.CreateMutexW(None, False, "Global\\HermesVoiceBridge")
+            if k32.GetLastError() != 183:                      # ERROR_ALREADY_EXISTS
+                return True
+            k32.CloseHandle(handle)
+            if time.time() >= wait_until:
+                return False
+            time.sleep(0.3)
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(_SOCK_NAME + f"-{os.getuid()}")
+            s.listen(4)
+            _instance_sock = s
+            return True
+        except OSError:
+            s.close()
+            if time.time() >= wait_until:
+                return False
+            time.sleep(0.3)
+
+
+def serve_commands(handlers: dict) -> None:
+    """Commands from `hermes_voice.py --toggle` etc. (Linux): one word per connection."""
+    if _instance_sock is None:
+        return
+
+    def loop() -> None:
+        while True:
+            try:
+                conn, _ = _instance_sock.accept()
+                with conn:
+                    word = conn.recv(64).decode("utf-8", "replace").strip()
+                    fn = handlers.get(word)
+                    conn.sendall(b"ok\n" if fn else b"unknown\n")
+                if fn:
+                    fn()
+            except Exception:
+                time.sleep(0.2)
+    threading.Thread(target=loop, daemon=True, name="control-socket").start()
+
+
+def send_command(word: str) -> bool:
+    """Send a command to the running instance; False if none is running."""
+    if IS_WIN:
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(_SOCK_NAME + f"-{os.getuid()}")
+        s.sendall(word.encode())
+        return s.recv(16).startswith(b"ok")
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+# ── speech-to-text on Linux: faster-whisper ──────────────────────────────────────────────────────
+_WHISPER: dict[str, object] = {}
+_WHISPER_LOCK = threading.Lock()
+# hex model names the config/self-improvement use -> whisper sizes
+_HEX_TO_WHISPER = {"whisper_large_v3_turbo": "large-v3-turbo", "whisper_large_v3": "large-v3",
+                   "whisper_medium": "medium", "whisper_small": "small", "whisper_base": "base"}
+# Whisper's well-known 'subtitles' it invents for silence / noise in Korean
+_HALLUCINATIONS = re.compile(r"(시청해\s?주셔서\s?감사|구독과\s?좋아요|구독\s?좋아요|다음\s?영상에서\s?만나|"
+                             r"자막\s?(제작|제공)|MBC\s?뉴스|끝까지\s?시청|감사합니다\.?$)")
+
+
+def _whisper_model(size: str, cfg: dict):
+    with _WHISPER_LOCK:
+        m = _WHISPER.get(size)
+        if m is None:
+            from faster_whisper import WhisperModel
+            m = WhisperModel(size, device=cfg.get("linux_asr_device", "cpu"),
+                             compute_type=cfg.get("linux_asr_compute_type", "int8"),
+                             cpu_threads=int(cfg.get("linux_asr_threads", 0) or 0))
+            _WHISPER[size] = m
+        return m
+
+
+def whisper_size(model: str, cfg: dict) -> str:
+    """Map a configured (hex) model name to a whisper size: the first pass uses linux_asr_model,
+    the 'big model' second pass linux_asr_model_second."""
+    if model == cfg.get("asr_model_second") or model in _HEX_TO_WHISPER:
+        return cfg.get("linux_asr_model_second") or _HEX_TO_WHISPER.get(model, "large-v3-turbo")
+    return cfg.get("linux_asr_model") or "small"
+
+
+def linux_transcribe(path: str, model: str, cfg: dict) -> str:
+    """Same contract as the hex CLI: text, or RuntimeError('no speech') when nothing was said."""
+    size = whisper_size(model, cfg)
+    wm = _whisper_model(size, cfg)
+    segments, _info = wm.transcribe(path, language=cfg.get("language", "ko"), beam_size=int(cfg.get("linux_asr_beam", 1)),
+                                    vad_filter=False, condition_on_previous_text=False,
+                                    initial_prompt=cfg.get("linux_asr_prompt") or None)
+    parts = []
+    for seg in segments:
+        if seg.no_speech_prob > 0.75 and seg.avg_logprob < -0.8:
+            continue
+        parts.append(seg.text.strip())
+    text = " ".join(p for p in parts if p).strip()
+    if not text or (_HALLUCINATIONS.search(text) and len(text) < 30):
+        raise RuntimeError("no speech was heard")
+    return text
+
+
+def warm_asr(cfg: dict) -> None:
+    if IS_WIN:
+        return
+    try:
+        _whisper_model(whisper_size(cfg.get("asr_model", ""), cfg), cfg)
+    except Exception:
+        pass
+
+
+# ── media / volume / YouTube keys ────────────────────────────────────────────────────────────────
+def _run(args: list[str], timeout: float = 5) -> bool:
+    try:
+        return subprocess.run(args, capture_output=True, timeout=timeout).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _have(tool: str) -> bool:
+    return shutil.which(tool) is not None
+
+
+def media_key(action: str, times: int = 1) -> bool:
+    """playpause | next | prev | mute | volup | voldown (each volume step = 2%, like the Windows key)."""
+    if IS_WIN:
+        import ctypes
+        vk = {"playpause": 0xB3, "next": 0xB0, "prev": 0xB1, "mute": 0xAD, "volup": 0xAF, "voldown": 0xAE}[action]
+        user32 = ctypes.windll.user32
+        for _ in range(max(1, times)):
+            user32.keybd_event(vk, 0, 0, 0)
+            user32.keybd_event(vk, 0, 2, 0)
+            time.sleep(0.03)
+        return True
+    if action in ("playpause", "next", "prev"):
+        cmd = {"playpause": "play-pause", "next": "next", "prev": "previous"}[action]
+        if _have("playerctl") and _run(["playerctl", cmd]):
+            return True
+        key = {"playpause": "XF86AudioPlay", "next": "XF86AudioNext", "prev": "XF86AudioPrev"}[action]
+        return _have("xdotool") and _run(["xdotool", "key", key])
+    if action == "mute":
+        if _have("wpctl") and _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]):
+            return True
+        return _have("pactl") and _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+    pct = 2 * max(1, times)
+    sign = "+" if action == "volup" else "-"
+    if _have("wpctl") and _run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{pct}%{sign}"]):
+        return True
+    return _have("pactl") and _run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{sign}{pct}%"])
+
+
+def seek(seconds: int) -> bool:
+    """Seek the playing media through MPRIS (works for YouTube in Chrome / Firefox)."""
+    if not _have("playerctl"):
+        return False
+    return _run(["playerctl", "position", f"{abs(seconds)}{'+' if seconds > 0 else '-'}"])
+
+
+def focus_youtube_window() -> bool:
+    """X11: put the browser window showing YouTube in front (xdotool)."""
+    if not _have("xdotool"):
+        return False
+    try:
+        r = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "YouTube"], capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    wins = r.stdout.split()
+    if not wins:
+        return False
+    return _run(["xdotool", "windowactivate", "--sync", wins[0]])
+
+
+def send_keys(*keys: str, times: int = 1) -> bool:
+    if not _have("xdotool"):
+        return False
+    ok = True
+    for _ in range(max(1, times)):
+        ok &= _run(["xdotool", "key", "--clearmodifiers", *keys])
+        time.sleep(0.03)
+    return ok
+
+
+def running_game() -> str | None:
+    """Linux: a process running from a Steam library (steamapps/common/<Game>/...), Proton included."""
+    skip = re.compile(r"(?i)(steamworks shared|proton|steam linux runtime|steamlinuxruntime|wallpaper_engine)")
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        cmd = raw.replace(b"\0", b" ").decode("utf-8", "replace")
+        m = re.search(r"/steamapps/common/([^/]+)/", cmd)
+        if m and not skip.search(m.group(1)):
+            return m.group(1)
+    return None

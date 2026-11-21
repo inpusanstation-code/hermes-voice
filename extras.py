@@ -16,12 +16,16 @@ import re
 import threading
 import time
 import uuid
-from ctypes import wintypes
 from pathlib import Path
+
+import platform_compat as pc
+
+if pc.IS_WIN:
+    from ctypes import wintypes
 
 APP_DIR = Path(__file__).resolve().parent
 REMINDERS = APP_DIR / "reminders.json"
-NOTES = Path.home() / "Documents" / "Hermes_Workspace" / "voice_notes.md"
+NOTES = pc.workspace() / "voice_notes.md"
 NOTES_ARCHIVE = NOTES.with_name("voice_notes_archive.md")
 
 
@@ -150,8 +154,38 @@ def _focus(hwnd: int) -> bool:
     return False
 
 
+def _run_media_linux(action: str, amount: int) -> str:
+    """Linux: playerctl (MPRIS) for play/pause/next/prev/seek, wpctl/pactl for volume, xdotool for YouTube keys."""
+    if action in ("playpause", "next", "prev", "mute"):
+        if not pc.media_key(action):
+            return "미디어를 조작하지 못했어요. playerctl이나 pactl이 설치돼 있는지 확인해 주세요."
+        return {"playpause": "재생/일시정지 버튼을 눌렀어요.", "next": "다음 영상으로 넘겼어요.",
+                "prev": "이전 영상으로 갔어요.", "mute": "음소거 버튼을 눌렀어요."}[action]
+    if action in ("volup", "voldown"):
+        if not pc.media_key(action, amount):
+            return "컴퓨터 소리를 바꾸지 못했어요. wpctl이나 pactl이 있어야 해요."
+        return f"컴퓨터 소리를 {'키웠' if action == 'volup' else '줄였'}어요."
+    secs = abs(amount)
+    when = f"{secs // 60}분" if secs >= 60 and secs % 60 == 0 else f"{secs}초"
+    if action == "seek" and pc.seek(amount):
+        return f"{when} {'앞으로' if amount > 0 else '뒤로'} 갔어요."
+    if not pc.focus_youtube_window():
+        return "유튜브 창을 찾지 못했어요. 유튜브가 열려 있는 창이 있어야 해요."
+    if action == "fullscreen":
+        pc.send_keys("f")
+        return "전체화면을 켜거나 껐어요."
+    tens, fives = divmod(secs, 10)
+    if tens:
+        pc.send_keys("l" if amount > 0 else "j", times=tens)
+    if fives >= 5:
+        pc.send_keys("Right" if amount > 0 else "Left")
+    return f"{when} {'앞으로' if amount > 0 else '뒤로'} 갔어요."
+
+
 def run_media(action: str, amount: int) -> str:
     """Do it; returns the short sentence to say."""
+    if not pc.IS_WIN:
+        return _run_media_linux(action, amount)
     if action in ("playpause", "next", "prev", "mute"):
         _key(VK[action])
         return {"playpause": "재생/일시정지 버튼을 눌렀어요.", "next": "다음 영상으로 넘겼어요.",
@@ -441,14 +475,10 @@ class Extras:
 
     def start_learning(self, manual: bool = False) -> bool:
         """Run self_improve.py --run in the background (low priority); reload what it changed when it ends."""
-        import subprocess
-        import sys
         if getattr(self, "learning", None) and self.learning.poll() is None:
             return False
-        py = APP_DIR / ".venv" / "Scripts" / "python.exe"
-        self.learning = subprocess.Popen([str(py if py.exists() else sys.executable), str(APP_DIR / "self_improve.py"),
-                                          "--run"], cwd=str(APP_DIR), stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, creationflags=0x08000000 | 0x00004000)
+        self.learning = pc.spawn_low_priority([str(pc.venv_python()), str(APP_DIR / "self_improve.py"), "--run"],
+                                              cwd=str(APP_DIR))
         self.log.info("self-improve started (%s, pid %d)", "asked" if manual else "nightly", self.learning.pid)
 
         def wait() -> None:

@@ -21,3 +21,6 @@ learned/
 
 # Silero VAD model (downloaded on first run)
 models/
+
+# screenshots taken by pc_helper_linux.py -Mode screenshot
+hermes_workspace/screenshots/

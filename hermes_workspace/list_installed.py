@@ -13,8 +13,12 @@ import re
 import subprocess
 import sys
 import time
-import winreg
 from pathlib import Path
+
+try:
+    import winreg                                  # Windows only; pc_helper_linux.py reuses the rest of this file
+except ImportError:
+    winreg = None
 
 STEAM_ROOTS = [Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")]
 EPIC_MANIFESTS = Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")

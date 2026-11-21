@@ -1,0 +1,13 @@
+# Hermes Voice on Linux (python3 -m venv .venv && .venv/bin/pip install -r requirements-linux.txt)
+numpy
+sounddevice
+pystray
+pynput
+pillow
+edge-tts
+pyopen-wakeword
+onnxruntime
+sherpa-onnx
+livekit
+supertonic
+faster-whisper

@@ -31,13 +31,22 @@ from pathlib import Path
 
 import edge_tts
 import numpy as np
-import pystray
 import sounddevice as sd
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw
-from pynput import keyboard
 from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures
+
+import platform_compat as pc
+# The tray and the global hotkey need a desktop session (X11 on Linux). Without one the app runs headless.
+try:
+    import pystray
+except Exception:                                   # no display / no tray backend
+    pystray = None
+try:
+    from pynput import keyboard
+except Exception:                                   # no X server (Wayland-only or headless)
+    keyboard = None
 
 import extras
 import ko_normalize
@@ -45,8 +54,10 @@ import refine
 
 # ── configuration ────────────────────────────────────────────────────────────────────────────
 APP_DIR = Path(__file__).resolve().parent
-HERMES_HOME = Path(os.environ["LOCALAPPDATA"]) / "hermes"
-HEX_ROOT = Path(os.environ["APPDATA"]) / "hex"
+HERMES_HOME = pc.hermes_home()
+HEX_ROOT = pc.hex_root()
+WORKSPACE = pc.workspace()
+PC_HELPER_SHELL = pc.pc_helper_shell()          # the PC helper command line Hermes is told to run
 
 DEFAULTS = {
     "hotkey": "f8",
@@ -248,7 +259,7 @@ DEFAULTS = {
         "(뉴스, 날씨, 처음 듣는 이름·프로그램 등)는 '찾아볼까요?'라고 묻지 말고 바로 web_search로 찾아서 답하라. "
         "사용자가 앱·게임·웹사이트(메모장, 크롬, 림월드, 유튜브, 네이버 등; '유튜브에서 고양이 영상'처럼 검색어도 함께)를 "
         "열어 달라고 분명히 요청했을 때만, 말로 약속만 하지 말고 그 즉시 반드시 terminal로 "
-        "powershell -NoProfile -ExecutionPolicy Bypass -File \"C:/Users/incho/Documents/Hermes_Workspace/pc_helper.ps1\" "
+        f"{PC_HELPER_SHELL} "
         "-Mode open -Name \"<사용자가 말한 이름 그대로>\" 한 번만 실행하라. 유튜브 채널(예: 위폴 채널)에 들어가 달라고 하면 "
         "검색하지 말고 같은 명령을 -Mode channel -Name \"<채널 이름이나 @핸들>\" 로 바로 한 번 실행하라. "
         "설치된 게임의 용량을 물으면 웹 검색하지 말고 같은 명령을 -Mode size -Name \"<게임 이름>\" 로 실행해 실제 설치 "
@@ -256,7 +267,7 @@ DEFAULTS = {
         "유튜브 채널이 아닌 특정 페이지에 들어가 달라고 하면 검색 결과를 여는 것으로 끝내지 말고, 먼저 web_search로 그 "
         "페이지의 정확한 주소를 찾은 뒤 같은 명령의 -Name에 그 전체 주소를 넣어 실행하라. "
         "유튜브 채널의 최신 동영상이나 영상을 틀어 달라고 하면(예: 위폴 최신 동영상 틀어 줘) 검색하거나 채널 페이지만 "
-        "열지 말고 같은 pc_helper.ps1 명령을 -Mode latest -Name \"<채널 이름이나 @핸들>\" 로 한 번만 실행하라(숏츠·"
+        "열지 말고 같은 pc_helper 명령을 -Mode latest -Name \"<채널 이름이나 @핸들>\" 로 한 번만 실행하라(숏츠·"
         "라이브를 뺀 일반 동영상 중 최신을 재생한다). 숏츠·쇼츠를 틀어 달라고 하면 -Mode shorts 로 실행하라. "
         "앱을 못 찾았다며 '비슷한 설치된 앱'을 알려 주면, 그중 사용자가 말한 이름과 소리가 비슷한 앱(예: 파세오·PASIO → "
         "Paseo)이 있으면 되묻지 말고 그 정확한 영어 이름으로 바로 다시 실행하라. "
@@ -270,16 +281,17 @@ DEFAULTS = {
         "도구나 명령이 실패하면 오류 메시지를 그대로 읽지 말고, 무엇이 왜 실패했는지와 어떻게 하면 되는지를 "
         "사람 말로 1~2문장으로 설명하라. "
         "실제로 끝나지 않은 작업을 끝났다고 말하지 마라. "
-        "사용자가 음성으로 남긴 메모·할 일은 C:/Users/incho/Documents/Hermes_Workspace/voice_notes.md 에 있다 "
+        f"사용자가 음성으로 남긴 메모·할 일은 {(WORKSPACE / 'voice_notes.md').as_posix()} 에 있다 "
         "(메모 추가·읽기·지우기와 타이머·알람·영상 멈춤 같은 명령은 음성 앱이 직접 처리하니, 너에게 오면 그 파일을 읽어서 도와라)."),
 }
 CONFIG = {**DEFAULTS, **(json.loads((APP_DIR / "config.json").read_text(encoding="utf-8"))
                          if (APP_DIR / "config.json").exists() else {})}
 
-FFMPEG = HERMES_HOME / "tools" / "ffmpeg-9.0.1-win32-x64" / "bin" / "ffmpeg.exe"
+FFMPEG = pc.ffmpeg(HERMES_HOME)
 HEX_CLI = HEX_ROOT / "bin" / "hex.com"
-WAKE_MODEL = HERMES_HOME / "hermes-agent" / "tools" / "wakewords" / "hey_hermes.tflite"
-NO_WINDOW = subprocess.CREATE_NO_WINDOW
+WAKE_MODEL = Path(CONFIG.get("wake_model") or
+                  HERMES_HOME / "hermes-agent" / "tools" / "wakewords" / "hey_hermes.tflite")
+NO_WINDOW = pc.NO_WINDOW
 
 ENGINE_RATE = 16000      # wake engine + ASR rate
 FRAME = 1280             # 80 ms at 16 kHz
@@ -295,6 +307,8 @@ log = logging.getLogger("hermes-voice")
 
 
 def api_key() -> str:
+    if os.environ.get("API_SERVER_KEY"):
+        return os.environ["API_SERVER_KEY"].strip()
     for line in (HERMES_HOME / ".env").read_text(encoding="utf-8").splitlines():
         if line.startswith("API_SERVER_KEY="):
             return line.split("=", 1)[1].strip()
@@ -920,6 +934,8 @@ class EchoCanceller:
 
 # ── speech-to-text via hex (the running Hex app transcribes on CPU) ──────────────────────────
 def hex_app_running() -> bool:
+    if not pc.IS_WIN:                       # Linux: faster-whisper runs in-process
+        return True
     return subprocess.run([HEX_CLI, "status"], capture_output=True, timeout=15,
                           creationflags=NO_WINDOW).returncode == 0
 
@@ -927,7 +943,7 @@ def hex_app_running() -> bool:
 def ensure_hex_app() -> bool:
     """Only transcribe through the running app: the standalone CLI path loads the model on the
     GPU (~870 MB) and can starve Strata."""
-    if hex_app_running():
+    if not pc.IS_WIN or hex_app_running():
         return True
     version = (HEX_ROOT / "current-version").read_text(encoding="utf-8").strip()
     subprocess.Popen([HEX_ROOT / "versions" / version / "hex.exe", "app"],
@@ -942,7 +958,10 @@ def ensure_hex_app() -> bool:
 
 def _hex_transcribe(path: str, model: str) -> str:
     """One hex run (one retry on a transient failure, e.g. exit 4 while a dictation is running).
-    'No speech was heard' is an answer, not a hiccup: it is not retried (that cost ~2 s per noise)."""
+    'No speech was heard' is an answer, not a hiccup: it is not retried (that cost ~2 s per noise).
+    Linux: faster-whisper with the same contract (RuntimeError('no speech ...') for silence)."""
+    if not pc.IS_WIN:
+        return pc.linux_transcribe(path, model, CONFIG)
     for attempt in (1, 2):
         res = subprocess.run([HEX_CLI, "transcribe", "--model", model, "--language", CONFIG["language"], path],
                              capture_output=True, timeout=120, creationflags=NO_WINDOW)
@@ -1345,7 +1364,11 @@ class HermesVoice:
         self.http_resp = None
         self.key = api_key()
         self.features = OpenWakeWordFeatures.from_builtin()
-        self.wake = OpenWakeWord.from_model(str(WAKE_MODEL))
+        # Hermes ships hey_hermes.tflite; without it (Hermes installed elsewhere, set 'wake_model') only the hotkey,
+        # Enter (headless) or `--toggle` start a conversation
+        self.wake = OpenWakeWord.from_model(str(WAKE_MODEL)) if WAKE_MODEL.exists() else None
+        if self.wake is None:
+            log.warning("wake word model not found (%s): wake word off, use the hotkey / --toggle", WAKE_MODEL)
         self.wake_streak = 0
         self.lock = threading.Lock()
         self.play_lock = threading.Lock()
@@ -1568,7 +1591,7 @@ class HermesVoice:
         # The wake model gets the echo-cancelled audio WITHOUT noise suppression: WebRTC NS took a clear
         # 'Hey Hermes' from 0.95 down to 0.26, so it almost never fired ('10번은 불러야 반응').
         over, peak = False, 0.0
-        for emb in self.features.process_streaming(asr.tobytes()):
+        for emb in (self.features.process_streaming(asr.tobytes()) if self.wake is not None else ()):
             for score in self.wake.process_streaming(emb):
                 over |= score >= CONFIG["wake_threshold"]
                 peak = max(peak, float(score))
@@ -3965,7 +3988,7 @@ def hermes_python(env: dict) -> Path | None:
     global _HERMES_PY
     if _HERMES_PY is not None and _HERMES_PY.exists():
         return _HERMES_PY
-    venvs = sorted((HERMES_HOME / "installs").glob("*/environments/*/venv/Scripts/python.exe"),
+    venvs = sorted((HERMES_HOME / "installs").glob(f"*/environments/*/{pc.VENV_PY_GLOB}"),
                    key=lambda p: p.stat().st_mtime, reverse=True)
     for py in venvs:
         try:
@@ -4118,7 +4141,7 @@ def _drop_doubled(core: str) -> str:
     return " ".join(words[cut:]) if cut else core
 
 
-PC_HELPER = Path(r"C:\Users\incho\Documents\Hermes_Workspace\pc_helper.ps1")
+PC_HELPER = pc.pc_helper_command()[-1]
 _QUICK_VERB_OPEN = r"(?:열어|켜|틀어|실행해|실행시켜|띄워)"
 _QUICK_VERB_CLOSE = r"(?:닫아|꺼|종료해|끝내)"
 _QUICK = re.compile(rf"^(?P<name>[가-힣A-Za-z0-9][가-힣A-Za-z0-9 ]{{0,18}}?)\s*(?:을|를)?\s*(?:좀\s*)?"
@@ -4172,9 +4195,7 @@ _PLAYPAUSE = re.compile(r"(재생\s?(을|이)?\s?(눌러|좀\s?눌러|해\s?줘|
 def press_media_play_pause() -> None:
     """The keyboard's play/pause media key: the browser playing the video toggles it (19:08 '재생을 눌러줘야지':
     Hermes said it could not press play)."""
-    user32 = ctypes.windll.user32
-    user32.keybd_event(0xB3, 0, 0, 0)                     # VK_MEDIA_PLAY_PAUSE down
-    user32.keybd_event(0xB3, 0, 2, 0)                     # up
+    pc.media_key("playpause")                             # VK_MEDIA_PLAY_PAUSE / playerctl play-pause
 
 
 def quick_pc_command(text: str) -> tuple[str, str] | None:
@@ -4284,7 +4305,7 @@ def speak_game_list(out: str) -> str:
 
 
 def run_pc_helper(mode: str, name: str, timeout: int = 60) -> tuple[bool, str]:
-    args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PC_HELPER), "-Mode", mode]
+    args = [*pc.pc_helper_command(), "-Mode", mode]
     if name:                                             # 'games' takes no name; an empty -Name is a parse error
         args += ["-Name", name]
     res = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
@@ -4425,13 +4446,11 @@ def is_restart_command(text: str) -> bool:
 def restart_app() -> None:
     """Start the new instance first (it waits for our single-instance mutex), then exit."""
     env = {**os.environ, "HERMES_VOICE_RESTART": "1"}
-    args = [str(APP_DIR / ".venv" / "Scripts" / "pythonw.exe"), str(APP_DIR / "hermes_voice.py")]
-    for flags in (0x00000008 | 0x00000200 | 0x01000000, 0x00000008 | 0x00000200):   # detached (+breakaway)
-        try:
-            subprocess.Popen(args, cwd=str(APP_DIR), env=env, creationflags=flags, close_fds=True)
-            break
-        except OSError:
-            continue
+    args = [str(pc.venv_python(gui=True)), str(APP_DIR / "hermes_voice.py"), *sys.argv[1:]]
+    try:
+        pc.spawn_detached(args, cwd=str(APP_DIR), env=env)
+    except OSError:
+        log.exception("restart: could not start the new instance")
     log.info("restarting app")
     os._exit(0)
 
@@ -4663,7 +4682,7 @@ def set_escalation_defaults(backend: str | None = None, model: str | None = None
     """Delegate to escalate.py so the file format and model validation live in one place."""
     args = ["--clear"] if clear else [a for k, v in (("--backend", backend), ("--model", model),
                                                        ("--permission", permission)) if v for a in (k, v)]
-    py = HERMES_HOME / "tools" / "python-3.14.7+20260901-win32-x64" / "python.exe"
+    py = pc.hermes_tool_python(HERMES_HOME)
     r = subprocess.run([str(py), str(ESCALATE_PY), "defaults", *args], capture_output=True, timeout=30,
                        creationflags=NO_WINDOW)
     log.info("escalation defaults %s -> rc %d %s", args, r.returncode, r.stdout.decode("utf-8", "replace")[:200])
@@ -4728,6 +4747,8 @@ _ERROR_EXPLANATIONS = [   # (pattern in the raw error, plain-language cause + wh
 
 def running_game() -> str | None:
     """Name of a running game (same rule as Strata_GameWatcher, which stops Strata to free VRAM for it)."""
+    if not pc.IS_WIN:
+        return pc.running_game()
     ps = (r"Get-Process | ? { $_.Path -match '(?i)\\steamapps\\common\\|^C:\\XboxGames\\|\\Epic Games\\' -and "
           r"$_.Path -notmatch '(?i)\\(Steamworks Shared|wallpaper_engine|Lossless Scaling|Soundpad|CrosshairX|"
           r"Minecraft Launcher|GameSave)\\' } | Select -First 1 -Expand Path")
@@ -5095,7 +5116,10 @@ class Bubble:
                                                      fg="#%02x%02x%02x" % STATE_COLOR[a] if a != IDLE else "white")
                     if self.icon:
                         self.icon.icon = tray_image(STATE_COLOR[a])
-                        self.icon.title = f"Hermes Voice — {STATE_LABEL[a]}"
+                        try:
+                            self.icon.title = f"Hermes Voice — {STATE_LABEL[a]}"
+                        except UnicodeError:           # pystray's plain-X11 backend takes Latin-1 titles only
+                            self.icon.title = "Hermes Voice"
                     if a == IDLE:
                         self.hide_at = time.time() + 6
                     else:
@@ -5130,13 +5154,25 @@ class Bubble:
         self.root.after(100, self.poll)
 
 
-STRATA_CONTROL = Path(os.environ["LOCALAPPDATA"]) / "Strata" / "Strata_Control.ps1"
+STRATA_CONTROL = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Strata" / "Strata_Control.ps1"
 _STRATA_WORD = r"(스트라타|스트래타|strata|로컬\s?서버)"
 
 
 def strata_control(action: str, timeout: int = 180) -> str:
     """Strata_Control.ps1 -Action on|off|status|auto: Strata is turned on and off by hand (the game watcher no
-    longer restarts it on its own while the mode is 'manual')."""
+    longer restarts it on its own while the mode is 'manual').
+    Linux: config 'strata_control_cmd' (e.g. ["systemctl", "--user"] style wrapper script taking the action as
+    its last argument, printing 'running=yes' for status); without it Strata control is not available."""
+    if not pc.IS_WIN:
+        cmd = CONFIG.get("strata_control_cmd")
+        if not cmd:
+            return "unsupported on this platform"
+        try:
+            r = subprocess.run([*cmd, action], capture_output=True, timeout=timeout)
+            return r.stdout.decode("utf-8", "replace").strip()
+        except Exception as exc:
+            log.exception("strata control %s failed", action)
+            return f"error {exc}"
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(STRATA_CONTROL),
                             "-Action", action], capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
@@ -5193,20 +5229,74 @@ def escalation_menu() -> pystray.Menu:
 
 def single_instance() -> bool:
     """Own the app mutex. A restart (HERMES_VOICE_RESTART=1) waits up to 15 s for the old instance to exit."""
-    k32 = ctypes.windll.kernel32
-    wait_until = time.time() + (15 if os.environ.pop("HERMES_VOICE_RESTART", "") == "1" else 0)
-    while True:
-        handle = k32.CreateMutexW(None, False, "Global\\HermesVoiceBridge")
-        if k32.GetLastError() != 183:                      # ERROR_ALREADY_EXISTS
-            return True
-        k32.CloseHandle(handle)
-        if time.time() >= wait_until:
-            return False
-        time.sleep(0.3)
+    return pc.single_instance(os.environ.pop("HERMES_VOICE_RESTART", "") == "1")
+
+
+def run_headless(app: "HermesVoice") -> None:
+    """No desktop (SSH, server, container): conversation lines and states go to the terminal; Enter = F8."""
+    def stdin_loop() -> None:
+        if not sys.stdin or not sys.stdin.isatty():
+            return
+        print("[Hermes Voice] Enter = 말하기 시작 / 끊기 (F8), Ctrl+C = 종료", flush=True)
+        for _line in sys.stdin:
+            app.on_hotkey()
+    threading.Thread(target=stdin_loop, daemon=True, name="stdin-hotkey").start()
+    last_state = None
+    try:
+        while True:
+            try:
+                kind, a, b = app.ui_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if kind == "state" and (a, b) != last_state:
+                last_state = (a, b)
+                print(f"[{STATE_LABEL.get(a, a)}] {b or ''}".rstrip(), flush=True)
+            elif kind in ("line", "edit_line"):
+                print(f"{a}{' (정리)' if kind == 'edit_line' else ''}: {b}", flush=True)
+            elif kind == "input":
+                print(f"  · {a}", flush=True)
+    except KeyboardInterrupt:
+        pass
+
+
+def start_hotkey(app: "HermesVoice"):
+    """Global F8 (pynput). On Linux it needs X11; under Wayland bind `hermes_voice.py --toggle` to a key instead."""
+    if keyboard is None:
+        log.warning("global hotkey unavailable (pynput needs X11); use `hermes_voice.py --toggle`")
+        return None
+    # GlobalHotKeys never fires for a lone function key, so match the key in a plain listener.
+    target = getattr(keyboard.Key, CONFIG["hotkey"].lower())
+    held = [False]
+
+    def on_press(key):
+        if key == target and not held[0]:          # first press only; auto-repeat ignored
+            held[0] = True
+            app.on_hotkey()
+
+    def on_release(key):
+        if key == target:
+            held[0] = False
+
+    try:
+        hotkey = keyboard.Listener(on_press=on_press, on_release=on_release)
+        hotkey.start()
+        return hotkey
+    except Exception:
+        log.exception("global hotkey failed; use `hermes_voice.py --toggle`")
+        return None
 
 
 def main() -> None:
+    args = sys.argv[1:]
+    if "--toggle" in args or "--stop" in args:      # Linux: talk to the running instance (desktop shortcut)
+        word = "toggle" if "--toggle" in args else "quit"
+        if not pc.send_command(word):
+            print("Hermes Voice is not running.", file=sys.stderr)
+            sys.exit(1)
+        return
+    headless = "--headless" in args or not pc.has_display() or pystray is None
     if not single_instance():
+        print("Hermes Voice is already running (use --toggle to start/stop talking).", file=sys.stderr)
         return
     # pythonw has no console: a native crash (onnx / WebRTC) would vanish without a trace (01:03 the app just
     # disappeared). faulthandler writes the stack of every thread to logs/crash.log instead.
@@ -5219,6 +5309,20 @@ def main() -> None:
     threading.excepthook = lambda a: log.error("thread %s crashed", a.thread.name if a.thread else "?",
                                                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     app = HermesVoice()
+    pc.serve_commands({"toggle": app.on_hotkey, "quit": lambda: os._exit(0)})
+    if not pc.IS_WIN:
+        threading.Thread(target=pc.warm_asr, args=(CONFIG,), daemon=True).start()
+    if headless:
+        log.info("no desktop session: running headless")
+        hotkey = start_hotkey(app) if pc.has_display() else None
+        threading.Thread(target=app.audio_loop, daemon=True).start()
+        threading.Thread(target=warm_prompts, daemon=True).start()
+        app.set_state(IDLE)
+        log.info("Hermes Voice started (headless)")
+        run_headless(app)
+        if hotkey:
+            hotkey.stop()
+        os._exit(0)
     bubble = Bubble(app)
 
     def quit_app(icon, _item):
@@ -5254,7 +5358,7 @@ def main() -> None:
                             pystray.MenuItem("목소리 작게 (−10%)", lambda i, _: save_settings(
                                 tts_volume=round(max(VOL_MIN, CONFIG["tts_volume"] - 0.1), 2))),
                             pystray.MenuItem("설정…", lambda i, _: subprocess.Popen(
-                                [str(APP_DIR / ".venv" / "Scripts" / "pythonw.exe"),
+                                [str(pc.venv_python(gui=True)),
                                  str(APP_DIR / "settings_panel.py")], cwd=str(APP_DIR))),
                             pystray.MenuItem("에러 해결 기본값", escalation_menu()),
                             pystray.MenuItem("로컬 모델 Strata", pystray.Menu(
@@ -5264,35 +5368,22 @@ def main() -> None:
                                     target=strata_control, args=("off",), daemon=True).start()),
                                 pystray.MenuItem("자동으로 켜고 끄기 (게임 감지)", lambda i, _: threading.Thread(
                                     target=strata_control, args=("auto",), daemon=True).start()))),
-                            pystray.MenuItem("로그 열기", lambda i, _: os.startfile(
+                            pystray.MenuItem("로그 열기", lambda i, _: pc.open_path(
                                 APP_DIR / "logs" / "hermes-voice.log")),
                             pystray.MenuItem("앱 다시 시작", lambda i, _: (i.stop(), restart_app())),
                             pystray.MenuItem("종료", quit_app)))
     bubble.icon = icon
     icon.run_detached()
 
-    # GlobalHotKeys never fires for a lone function key, so match the key in a plain listener.
-    target = getattr(keyboard.Key, CONFIG["hotkey"].lower())
-    held = [False]
-
-    def on_press(key):
-        if key == target and not held[0]:          # first press only; auto-repeat ignored
-            held[0] = True
-            app.on_hotkey()
-
-    def on_release(key):
-        if key == target:
-            held[0] = False
-
-    hotkey = keyboard.Listener(on_press=on_press, on_release=on_release)
-    hotkey.start()
+    hotkey = start_hotkey(app)
     threading.Thread(target=app.audio_loop, daemon=True).start()
     # warm the TTS model and pre-render the fixed prompts so greetings play instantly
     threading.Thread(target=warm_prompts, daemon=True).start()
     app.set_state(IDLE)
     log.info("Hermes Voice started")
     bubble.root.mainloop()
-    hotkey.stop()
+    if hotkey:
+        hotkey.stop()
     os._exit(0)
 
 

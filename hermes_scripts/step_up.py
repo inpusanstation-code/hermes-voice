@@ -24,7 +24,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-HOME = Path(os.environ.get("HERMES_HOME") or Path(os.environ["LOCALAPPDATA"]) / "hermes")
+HOME = Path(os.environ.get("HERMES_HOME") or
+            (Path(os.environ["LOCALAPPDATA"]) / "hermes" if os.name == "nt" else Path.home() / ".hermes"))
 API = "http://127.0.0.1:8642"
 MODELS = {   # per provider: level -> model id
     "claude-subscription-directsdk-experimental": {"sonnet": "claude-sonnet-5-5[1m]", "opus": "claude-opus-5-5[1m]"},
