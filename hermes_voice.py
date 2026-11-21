@@ -1089,6 +1089,18 @@ _KEO = re.compile(r"(?<![가-힣])커(?=\s?(달라고|달라|줘|봐|보라고|�
 
 
 _LEARNED_FIXES = APP_DIR / "learned" / "asr_fixes.json"
+_PENDING_NOTICE = APP_DIR / "learned" / "pending_notice.json"   # self_improve.py NOTICE
+
+
+def take_pending_notice() -> str:
+    """The nightly run's one-time notice (self_improve.notify_if_ready), removed once read."""
+    try:
+        text = json.loads(_PENDING_NOTICE.read_text(encoding="utf-8")).get("text", "")
+        _PENDING_NOTICE.unlink()
+    except (OSError, ValueError):
+        return ""
+    log.info("pending notice: %s", text)
+    return text
 _learned_cache: dict = {"mtime": None, "rules": []}
 
 
@@ -2417,7 +2429,8 @@ class HermesVoice:
         self.drain_input()                                 # nothing left over from the last conversation
         self.play(BEEP_START)
         if self.job_q.empty():
-            self.say(random.choice(CONFIG["greetings"]))  # greet instead of silently waiting
+            # a notice the nightly run left (e.g. 'time to train the 9B') replaces the greeting, once
+            self.say(take_pending_notice() or random.choice(CONFIG["greetings"]))  # greet instead of silently waiting
         # (called back to report a finished background job: hear() hands that over first)
         timeout, first, misses = CONFIG["first_listen_sec"], True, 0
         try:

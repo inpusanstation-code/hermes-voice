@@ -505,6 +505,15 @@ class Extras:
         if re.search(r"(어젯밤|밤에|자동으로|스스로|혼자)?.*(뭐|뭘|무엇을?)\s?(고쳤|배웠|학습했|개선했|바꿨)|학습(한|된)\s?(거|내용|결과)", t):
             self.app.say(self_improve.report())
             return True
+        if re.search(r"(9b|9비|구비|지휘자|로컬\s?모델|학습\s?자료|고칠\s?점).*(얼마나|몇\s?개|모였|쌓였|학습할\s?때|학습해야)", t, re.I):
+            r = self_improve.train_readiness(pc, update=False)
+            if r["ready"]:
+                self.app.say(self_improve.readiness_text(r))
+            else:
+                self.app.say(f"로컬 9B 고칠 점은 지금 {r['cases']}개 모였어요. {r['need']}개가 모이고 최근 일주일 답의 "
+                             f"{round(r['min_rate'] * 100)}퍼센트 넘게 문제가 있으면 학습할 때라고 알려 드릴게요. "
+                             f"지금은 {round(r['rate'] * 100)}퍼센트예요.")
+            return True
         if re.search(r"(지금|당장|오늘\s?거|지금까지\s?거)\s?(학습|자가\s?개선|개선\s?작업)\s?(해|시작|돌려)", t):
             if self.start_learning(manual=True):
                 self.app.say("지금까지 대화로 학습을 시작할게요. 몇 분 걸리고, 끝나면 알려 드릴게요.")

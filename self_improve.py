@@ -17,6 +17,8 @@ What it learns
   3. The local 9B's mistakes. new-model's loop/collect.py reads the 9B's real conversations and appends the bad
      turns (offered instead of doing, formal speech, a number not in the search result, …) to
      new-model/data/loop/failures.jsonl, the material for its next LoRA. Only adds data; nothing to roll back.
+     When enough has built up to be worth training (train_readiness), it says so once: a desktop notification
+     that night and, at the start of the next conversation, Hermes says it instead of the greeting.
 Every applied run backs up what it touches (learned/backups/<stamp>) and is listed in learned/history.json.
 """
 from __future__ import annotations
@@ -48,6 +50,8 @@ BACKUPS = LEARNED / "backups"
 LOG = APP_DIR / "logs" / "hermes-voice.log"
 UTTER = APP_DIR / "logs" / "utterances"
 CONFIG_PATH = APP_DIR / "config.json"
+NOTICE = LEARNED / "pending_notice.json"   # said once at the start of the next conversation, then removed
+TRAIN_CASES, TRAIN_RATE = 40, 0.15         # defaults for config.json train_notify_cases / train_notify_rate
 PROFILE = APP_DIR / "speaker_profile.json"
 
 MAX_NEW_FIXES = 5
@@ -320,6 +324,79 @@ def collect_9b_failures(pc, dry: bool) -> dict:
     return {"turns": int(m.group(1)), "failures": int(m.group(2))}
 
 
+def current_adapter(pc) -> str:
+    """The adapter the 9B server loads (ADAPTER in new-model's serve_conductor.py), e.g. 'conductor_v2'."""
+    try:
+        text = (pc.NEW_MODEL / "conductor_train" / "serve_conductor.py").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(r'^ADAPTER\s*=.*?"lora"\s*/\s*"([^"]+)"', text, re.M)
+    return m.group(1) if m else ""
+
+
+def train_readiness(pc, update: bool = True) -> dict:
+    """Is it worth training the 9B's next LoRA? Counts trainable 'habit' cases collected since the adapter in
+    use was set (a new adapter starts the count again) and the 9B's failure rate over the last 7 nights.
+    ready = enough cases AND the rate says the 9B still gets things wrong often enough to matter."""
+    cfg = load_json(CONFIG_PATH, {})
+    need, min_rate = int(cfg.get("train_notify_cases", TRAIN_CASES)), float(cfg.get("train_notify_rate", TRAIN_RATE))
+    rows = []
+    try:
+        with (pc.NEW_MODEL / "data" / "loop" / "failures.jsonl").open(encoding="utf-8") as f:
+            rows = [json.loads(l) for l in f if l.strip()]
+    except (OSError, json.JSONDecodeError):
+        pass
+    st, adapter = load_json(STATE, {}), current_adapter(pc)
+    if st.get("train_adapter") != adapter:                # a new adapter: only what it gets wrong counts
+        first = "train_adapter" not in st                  # (the first time, everything so far is the current one's)
+        st.update(train_adapter=adapter, train_rows_at_adapter=0 if first else len(rows), train_notified_cases=0)
+        if update:
+            save_json(STATE, st)
+    new = [r for r in rows[st.get("train_rows_at_adapter", 0):] if r.get("train_ok") and r.get("kind") == "habit"]
+    week = time.time() - 7 * 86400
+    nights = [h["nine_b"] for h in load_json(HISTORY, [])
+              if isinstance(h.get("nine_b"), dict) and "turns" in h["nine_b"] and time.mktime(time.strptime(h["at"], "%Y-%m-%d %H:%M")) >= week]
+    turns, fails = sum(n["turns"] for n in nights), sum(n["failures"] for n in nights)
+    rate = fails / turns if turns else 0.0
+    kinds = Counter(w for r in new for w in r.get("why", []))
+    return {"adapter": adapter, "cases": len(new), "need": need, "rate": rate, "min_rate": min_rate, "turns": turns,
+            "kinds": kinds.most_common(4), "ready": len(new) >= need and rate >= min_rate,
+            "notified": st.get("train_notified_cases", 0)}
+
+
+KIND_KO = {"formal": "합니다체", "listy": "목록처럼 말하기", "narrate": "'찾아보겠습니다' 말하기", "offer": "할 일을 되묻기",
+           "promise": "말만 하고 안 하기", "no_search": "검색 안 하기", "no_local": "PC 확인 안 하기",
+           "ask_user": "확인을 떠넘기기", "cjk": "한자 섞기", "fahrenheit": "화씨", "unseen_number": "없는 숫자 말하기"}
+
+
+def readiness_text(r: dict) -> str:
+    top = ", ".join(KIND_KO.get(k, k) for k, _ in r["kinds"][:3])
+    return (f"로컬 9B가 고칠 점이 {r['cases']}개 모였어요. 최근 일주일 답의 {round(r['rate'] * 100)}퍼센트에 문제가 있었고, "
+            f"많은 건 {top} 순이에요. 이제 새로 학습할 만해요. 학습은 두 시간 반쯤 걸리고 그동안 9B는 쉬어요.")
+
+
+def notify_if_ready(pc) -> dict:
+    """Says 'time to train' once per {need} new cases: a desktop notification now, a spoken line next conversation."""
+    r = train_readiness(pc)
+    say(f"9B training: {r['cases']}/{r['need']} new cases since {r['adapter'] or '?'}, failure rate "
+        f"{r['rate']:.0%} over {r['turns']} turns this week (needs {r['min_rate']:.0%})")
+    if not r["ready"] or r["cases"] < r["notified"] + r["need"]:
+        return r
+    text = readiness_text(r)
+    save_json(NOTICE, {"at": time.strftime("%Y-%m-%d %H:%M"), "text": text})
+    st = load_json(STATE, {})
+    st["train_notified_cases"] = r["cases"]
+    save_json(STATE, st)
+    if not pc.IS_WIN:
+        try:
+            subprocess.run(["notify-send", "-a", "Hermes Voice", "-u", "critical", "-t", "0",
+                            "로컬 9B 학습할 때가 됐어요", text], timeout=10, check=False)
+        except OSError as e:
+            say(f"  notify-send failed: {e}")
+    say("  told the user: " + text)
+    return {**r, "notified_now": True}
+
+
 # ── run / report / rollback ───────────────────────────────────────────────────────────────────────────
 def run(dry: bool) -> dict:
     sys.path.insert(0, str(APP_DIR))
@@ -399,17 +476,21 @@ def run(dry: bool) -> dict:
              "summary": ("어젯밤 학습으로 " + ", ".join(summary) + "을(를) 추가하거나 고쳤어요.") if summary
              else "어젯밤 학습에서는 바꿀 만한 게 없었어요.",
              "backup": f"backups/{stamp}" if not dry else None}
+    if collected.get("failures"):
+        entry["summary"] += f" 로컬 9B 답 {collected['turns']}개 중에 고칠 점이 있는 {collected['failures']}개를 학습 자료로 모았어요."
     if not dry:
+        if not changes:
+            shutil.rmtree(backup, ignore_errors=True)
+            entry["backup"] = None
         hist = load_json(HISTORY, [])
         save_json(HISTORY, (hist + [entry])[-60:])
         st_ = load_json(STATE, {})
         st_["last_run_day"] = time.strftime("%Y-%m-%d")
         save_json(STATE, st_)
-        if not changes:
-            shutil.rmtree(backup, ignore_errors=True)
-            entry["backup"] = None
-    if collected.get("failures"):
-        entry["summary"] += f" 로컬 9B 답 {collected['turns']}개 중에 고칠 점이 있는 {collected['failures']}개를 학습 자료로 모았어요."
+        try:                                              # after the history: the weekly rate counts tonight too
+            notify_if_ready(hv.pc)
+        except Exception as e:                            # the notice must never break the nightly run
+            say(f"9B training notice failed: {e}")
     say("self-improve done: " + entry["summary"])
     return entry
 
