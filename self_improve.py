@@ -14,6 +14,9 @@ What it learns
      (copies: utterances rotate after 200). New user samples come only from clips NOT in the test set, and only
      through SpeakerID.learn_user (judged by the enrollment lines). Thresholds move at most +-0.04 and only when
      the test set gets better on one side and no worse on the other.
+  3. The local 9B's mistakes. new-model's loop/collect.py reads the 9B's real conversations and appends the bad
+     turns (offered instead of doing, formal speech, a number not in the search result, …) to
+     new-model/data/loop/failures.jsonl, the material for its next LoRA. Only adds data; nothing to roll back.
 Every applied run backs up what it touches (learned/backups/<stamp>) and is listed in learned/history.json.
 """
 from __future__ import annotations
@@ -24,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -292,6 +296,30 @@ def tune(sp, items, hv, base: tuple) -> dict:
     return best
 
 
+def collect_9b_failures(pc, dry: bool) -> dict:
+    """Run new-model's collector; {'turns': n, 'failures': n} or {'skipped': why}."""
+    script = pc.NEW_MODEL / "loop" / "collect.py"
+    if not (script.exists() and Path(pc.NEW_MODEL_PY).exists()):
+        say("9B failures: new-model or its python not found, skipped")
+        return {"skipped": "new-model not found"}
+    if dry:
+        say(f"9B failures: would run {script}")
+        return {"skipped": "dry run"}
+    try:
+        r = subprocess.run([str(pc.NEW_MODEL_PY), "-B", str(script)], cwd=str(pc.NEW_MODEL), capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        say(f"9B failures: collect.py did not run: {e}")
+        return {"skipped": str(e)[:200]}
+    for line in (r.stdout or "").splitlines()[:12]:
+        say("  " + line)
+    m = re.search(r"turns checked (\d+), failures (\d+)", r.stdout or "")
+    if r.returncode or not m:
+        say(f"9B failures: collect.py failed (exit {r.returncode}): {(r.stderr or '')[-300:]}")
+        return {"skipped": f"exit {r.returncode}"}
+    return {"turns": int(m.group(1)), "failures": int(m.group(2))}
+
+
 # ── run / report / rollback ───────────────────────────────────────────────────────────────────────────
 def run(dry: bool) -> dict:
     sys.path.insert(0, str(APP_DIR))
@@ -365,7 +393,9 @@ def run(dry: bool) -> dict:
     else:
         say("voice not enrolled: skipping the voice check")
 
-    entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "dry": dry, "changes": changes,
+    # 3. the local 9B's mistakes -> new-model's training material (appends only, so a dry run skips it)
+    collected = collect_9b_failures(hv.pc, dry)
+    entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "dry": dry, "changes": changes, "nine_b": collected,
              "summary": ("어젯밤 학습으로 " + ", ".join(summary) + "을(를) 추가하거나 고쳤어요.") if summary
              else "어젯밤 학습에서는 바꿀 만한 게 없었어요.",
              "backup": f"backups/{stamp}" if not dry else None}
@@ -378,6 +408,8 @@ def run(dry: bool) -> dict:
         if not changes:
             shutil.rmtree(backup, ignore_errors=True)
             entry["backup"] = None
+    if collected.get("failures"):
+        entry["summary"] += f" 로컬 9B 답 {collected['turns']}개 중에 고칠 점이 있는 {collected['failures']}개를 학습 자료로 모았어요."
     say("self-improve done: " + entry["summary"])
     return entry
 

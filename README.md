@@ -107,6 +107,7 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 
 ## 밤마다 스스로 개선 (`self_improve.py`)
 새벽 3~6시, 15분 이상 대화가 없을 때 하루 한 번: 그날 문장을 Whisper로 다시 받아 적어 반복되는 오인식을 고침 규칙으로(`learned/asr_fixes.json`), 사용자/TV 시험 세트로 목소리 구별 학습·기준 조정(나빠지면 적용 안 함). 백업은 `learned/backups`. 말로: "지금 학습해", "어젯밤 뭐 고쳤어", "학습한 거 되돌려". 수동: `python self_improve.py --dry-run | --run | --report | --rollback`.
+같은 밤에 로컬 9B의 실제 대화에서 고칠 점(되묻기, 합니다체, "찾아보겠습니다", 검색 결과에 없는 숫자, 화씨, 같은 요청 반복 …)을 `new-model/loop/collect.py`로 모아 `failures.jsonl`에 덧붙임 (다음 LoRA 학습 자료. 데이터만 늘리므로 되돌릴 것 없음, `--dry-run`에서는 건너뜀).
 
 ## 리눅스에서 실행 (Linux 버전)
 같은 코드가 리눅스에서도 돈다. 윈도우 전용 부분은 `platform_compat.py`가 바꿔 끼운다 (윈도우에서는 예전과 똑같이 동작).
