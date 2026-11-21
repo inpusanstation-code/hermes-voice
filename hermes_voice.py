@@ -144,6 +144,8 @@ DEFAULTS = {
     "guide_hint": ("[음성 앱 메모(PC 문제): terminal(pc_helper sysinfo 포함)이나 tool_search를 먼저 부르지 마라. 첫 도구는 skill_view다. 지금 있는 PC 가이드는 아래뿐이다:\n{guides}\n"
                    "이 문제에 맞는 가이드를 하나 골라 skill_view로 열어라. 맞는 게 없으면 ask-claude-new-guide를 열어라. "
                    "연 가이드는 1단계부터 한 단계씩 terminal로 실행하고, ⚠ 단계는 먼저 사용자에게 물어라.]"),
+    "task_guide_note": ("[음성 앱 메모(가이드 {name}): 이 요청에는 미리 써 둔 정답 순서가 있다. 아래 순서대로 이번 답에서 바로 "
+                        "해라(명령은 그대로 쓰고, 말투는 평소 규칙대로). 이 메모 이야기는 꺼내지 마라.\n{body}]"),
     "guide_retry_note": ("[음성 앱 메모: 사용자가 방금 해 본 방법으로는 아직 안 된다고 했다. ask-claude-new-guide를 skill_view로 열고, "
                          "그 1단계의 -Tried에 지금까지 해 본 것과 결과를 적어 새 가이드를 받아 따라라.]"),
     # skills/ is D:\HermesShared\skills on both systems, so guides saved on either one are seen by both
@@ -3097,6 +3099,12 @@ class HermesVoice:
             if m.get("guides") and recent_pc and guide_failed(request):   # '소리가 아직 안 나와'도 여기(짧은 말만)
                 note = (note + " " + CONFIG["guide_retry_note"]).strip()   # 해 본 가이드가 안 통함 → 새 가이드
                 log.info("guide retry hint for: %s", request[:60])
+            elif m.get("guides") and CONFIG.get("task_guides", True) and (found := task_guides(request)):
+                for name, body in found:                   # 미리 써 둔 정답 가이드: 찾을 필요 없이 통째로 붙인다
+                    note = (note + "\n" + CONFIG["task_guide_note"].format(name=name, body=body)).strip()
+                if pc_trouble(request):
+                    self.last_pc_trouble_at = time.time()
+                log.info("task guide %s for: %s", ", ".join(n for n, _ in found), request[:60])
             elif m.get("guides") and pc_trouble(request):   # PC 문제: 이 요청에만 '가이드 먼저' + 지금 있는 가이드 목록
                 note = (note + " " + CONFIG["guide_hint"].format(guides=guide_list())).strip()
                 self.last_pc_trouble_at = time.time()
@@ -5156,6 +5164,44 @@ def guide_list() -> str:
         else:
             rows.append(line)
     return "\n".join(rows[-40:] + ([last] if last else []))
+
+
+def _guide_files():
+    """(SKILL.md path, its text) for the guides of this OS in the shared guide folder."""
+    root = Path(CONFIG.get("guide_dir") or "")
+    for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
+        try:
+            text = f.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        plat = re.search(r"^platforms:\s*\[?([^\]\n]*)", text[:1500], re.M)
+        if plat and plat.group(1).strip():
+            names = {x.strip().strip("'\"").lower() for x in plat.group(1).split(",")}
+            if ("windows" if pc.IS_WIN else "linux") not in names:
+                continue
+        yield f, text
+
+
+def task_guides(request: str, limit: int = 2) -> list[tuple[str, str]]:
+    """Guides written in advance for jobs the 9B can't do well on its own (2026-11-22): a guide whose
+    'triggers:' regex matches the request is handed over whole, so the 9B follows it without having to find
+    and open it first (one tool call = one more prompt read). [(name, body)]"""
+    head, out = (request or "").split("[")[0], []
+    for f, text in _guide_files():
+        m = re.search(r"^triggers:\s*(.+)$", text[:1500], re.M)
+        if not m:
+            continue
+        try:
+            if not re.search(m.group(1).strip().strip("'\""), head, re.I):
+                continue
+        except re.error as e:
+            log.warning("guide %s: bad triggers: %s", f.parent.name, e)
+            continue
+        body = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.S).strip()
+        out.append((f.parent.name, body[:CONFIG.get("task_guide_max_chars", 2000)]))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def guide_cli(*args: str) -> str:

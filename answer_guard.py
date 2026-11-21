@@ -140,6 +140,10 @@ def session_sources(state_db: Path, session_id: str) -> str:
     return " ".join(r[0] for r in rows)
 
 
+def _plain(s: str) -> str:
+    return re.sub(r"[\s.,!?~…'\"]", "", s or "")
+
+
 class Guard:
     """One turn's sentence check. web_used() when a web tool starts; check(s) -> the sentence to speak or ''."""
 
@@ -160,6 +164,8 @@ class Guard:
     def check(self, s: str) -> str:
         if is_narration(s):
             return self._drop("narration", s)
+        if _plain(s) and _plain(s) == _plain(self.request.split("[")[0]):   # the 9B reading the question back
+            return self._drop("the user's own question", s)
         out = celsius(polite(s))
         if self.web and NUM.search(out):
             src = session_sources(self.db, self.sid)

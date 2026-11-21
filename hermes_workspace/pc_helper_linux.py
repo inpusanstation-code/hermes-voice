@@ -512,8 +512,13 @@ def screenshot(process: str = "") -> int:
     return 1
 
 
+# Steam installs these tools like games; they are not something the user plays (2026-11-22: "Steam Linux Runtime 4.0"
+# was read out as a game)
+_STEAM_TOOLS = re.compile(r"^(steam linux runtime|proton\b|steamworks common|steam runtime)", re.I)
+
+
 def games() -> int:
-    steam = li.steam_games()
+    steam = [g for g in li.steam_games() if not _STEAM_TOOLS.search(str(g.get("name") if isinstance(g, dict) else g))]
     print(f"설치된 게임 {len(steam)}개")
     if steam:
         print("[Steam] " + ", ".join(li.ko_name(i) for i in steam))

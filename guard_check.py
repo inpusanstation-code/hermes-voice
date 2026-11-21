@@ -55,4 +55,11 @@ for s, want in NUMS:
     got = unseen_numbers(s, src)
     bad += got != want
     print("ok " if got == want else "BAD", s, "->", got)
+from pathlib import Path
+from answer_guard import Guard
+g = Guard(Path("/nonexistent"), "x", "지금 여기 컴에 깔린 게임 뭐가 있니?")
+for s, want in [("지금 여기 컴에 깔린 게임 뭐가 있니?", ""), ("설치된 게임은 하나예요.", "설치된 게임은 하나예요.")]:
+    got = g.check(s)
+    bad += got != want
+    print("ok " if got == want else "BAD", "echo" if not want else "keep", s, "->", repr(got))
 print("all ok" if not bad else f"{bad} wrong")

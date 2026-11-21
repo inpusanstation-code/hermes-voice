@@ -116,6 +116,21 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 - **음성:** 앱이 직접 처리 (`voice_model_ladder`, 설정 패널 › 대화). 하이쿠가 `[STEP_UP]`이라고 넘기거나, 실패하거나, 사용자가 "아니 그게 아니라/다시 해" 하면 같은 요청을 한 단계 위 모델이 각자의 대화에서 처리.
 - **디스코드·CLI·cron (Hermes 쪽):** Hermes 기본 모델을 하이쿠 5.5로 두고, `SOUL.md`의 규칙에 따라 어려운 일은 `hermes_scripts/step_up.py`(Hermes `scripts/`에 둠)로 소네트 → 오퍼스에게 넘김. Hermes 기본 모델이 Claude가 아니면 스크립트는 쓰지 않음.
 
+## 9B용 정답 가이드 (`guides/`, 2026-11-22)
+9B는 정해진 순서를 따라 하는 건 잘한다. 그래서 지난 대화(윈도우·리눅스 Hermes 기록: 35B·하이쿠가 처리한 요청, 9B가 틀린 요청)를
+보고 **자주 나오는 일의 정답 순서를 미리 가이드로** 써 둔다. 요청이 가이드의 `triggers:`(정규식)에 맞으면 앱이 그 가이드를 9B 요청에
+통째로 붙인다(9B 칸만, 찾고 여는 도구 호출 없이). 맞는 게 없고 PC 문제면 예전처럼 가이드 목록 + `ask-claude-new-guide`.
+- 실제로 쓰는 곳: Hermes 공용 스킬 `skills/guides/<이름>/SKILL.md`(= `/mnt/storage/HermesShared/skills/guides`, 윈도우와 공유).
+  여기 `guides/`는 사본(고치면 거기 복사). 리눅스 명령이라 `platforms: [linux]`(윈도우 앱은 안 붙임)
+- 지금 있는 것: `youtube-play`(채널·최신 영상·숏츠·재생·끄기), `news-briefing`, `weather`, `place-recommend`(지도 검색),
+  `installed-games`(목록·용량), `pc-status`(상태·업그레이드, 이 PC 메인보드 사양), `what-i-can-do`, `linux-no-sound`,
+  `linux-network`, `linux-disk-space`(⚠ 단계는 먼저 묻기)
+- 효과(같은 질문, 가이드 없이 → 있게): 게임 용량 윈도우 명령으로 실패 36초 → "5.5기가예요" 5초, "뭐 할 수 있어"가 내부 기능 나열 →
+  자연스러운 소개, 맛집 도구 한 번 줄고 주소 안 읽음, DDR5 판단에 메인보드 확인·최대 128기가, 날씨는 페이지를 안 열어 13초
+- 시험: `guide_eval.py "질문" …` / `guide_eval.py --no-guides "질문"` (소리 끈 실제 경로, 세션 `voice-test-…`)
+- 가이드 쓸 때 주의: 예시 문장의 이름·숫자는 9B가 그대로 베낀다(행동 메모의 '림월드' 예시를 보고 없는 림월드를 말함) → "결과에
+  나온 이름만"을 적고, 명령은 이 PC에서 먼저 돌려 본 것만. 끄기 `config.json` `"task_guides": false`
+
 ## 밤마다 스스로 개선 (`self_improve.py`)
 새벽 3~6시, 15분 이상 대화가 없을 때 하루 한 번: 그날 문장을 Whisper로 다시 받아 적어 반복되는 오인식을 고침 규칙으로(`learned/asr_fixes.json`), 사용자/TV 시험 세트로 목소리 구별 학습·기준 조정(나빠지면 적용 안 함). 백업은 `learned/backups`. 말로: "지금 학습해", "어젯밤 뭐 고쳤어", "학습한 거 되돌려". 수동: `python self_improve.py --dry-run | --run | --report | --rollback`.
 같은 밤에 로컬 9B의 실제 대화에서 고칠 점(되묻기, 합니다체, "찾아보겠습니다", 검색 결과에 없는 숫자, 화씨, 같은 요청 반복 …)을 `new-model/loop/collect.py`로 모아 `failures.jsonl`에 덧붙임 (다음 LoRA 학습 자료. 데이터만 늘리므로 되돌릴 것 없음, `--dry-run`에서는 건너뜀).
