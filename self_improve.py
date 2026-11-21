@@ -372,7 +372,7 @@ KIND_KO = {"formal": "합니다체", "listy": "목록처럼 말하기", "narrate
 def readiness_text(r: dict) -> str:
     top = ", ".join(KIND_KO.get(k, k) for k, _ in r["kinds"][:3])
     return (f"로컬 9B가 고칠 점이 {r['cases']}개 모였어요. 최근 일주일 답의 {round(r['rate'] * 100)}퍼센트에 문제가 있었고, "
-            f"많은 건 {top} 순이에요. 이제 새로 학습할 만해요. 학습은 두 시간 반쯤 걸리고 그동안 9B는 쉬어요.")
+            f"많은 건 {top} 순이에요. 이제 새로 학습할 만해요. 학습은 서너 시간 걸리고 그동안 9B는 쉬어요.")
 
 
 def notify_if_ready(pc) -> dict:
@@ -390,7 +390,10 @@ def notify_if_ready(pc) -> dict:
     if not pc.IS_WIN:
         try:
             subprocess.run(["notify-send", "-a", "Hermes Voice", "-u", "critical", "-t", "0",
-                            "로컬 9B 학습할 때가 됐어요", text], timeout=10, check=False)
+                            "로컬 9B 학습할 때가 됐어요",
+                            text + "\n\n밤에 터미널에서: cd \"" + str(pc.NEW_MODEL) + "\" && sh conductor_train/run_v4_chain_linux.sh"
+                            "\n(정답 쓰기 → 학습 → v2와 비교, 3~4시간. 어댑터는 점수를 보고 직접 바꿈)"],
+                           timeout=10, check=False)
         except OSError as e:
             say(f"  notify-send failed: {e}")
     say("  told the user: " + text)
