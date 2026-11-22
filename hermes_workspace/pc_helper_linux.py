@@ -302,6 +302,10 @@ def open_app(query: str, dry_run: bool = False) -> int:
         print("무엇을 열지 이름을 알려 주세요.")
         return 1
     hits, note = _match(query, _candidates())
+    if not hits:
+        web = li.open_web_fallback(query, dry_run)       # 'Gemini' etc.: no app here, the web page is the service
+        if web is not None:
+            return web
     if note:
         print(note)
     if not hits:

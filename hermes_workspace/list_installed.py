@@ -387,6 +387,35 @@ WEB_SITES = {  # spoken names -> (display name, home page, search URL or None)
     ("트위치", "twitch"): ("트위치", "https://www.twitch.tv", None),
     ("네이버지도", "카카오맵", "지도"): ("지도", "https://map.naver.com", "https://map.naver.com/p/search/{}"),
 }
+# Web services that are usually not an installed app: opened in the browser ONLY when no app matched (an installed
+# Claude / Notion app still wins). 2026-11-22: '재미나이 좀 열어줘' -> "'재미나이'라는 앱은 없네요 … 열어드릴까요?"
+WEB_FALLBACK = {
+    ("제미나이", "재미나이", "제미니", "구글제미나이", "gemini", "googlegemini"): ("제미나이", "https://gemini.google.com"),
+    ("챗지피티", "챗gpt", "지피티", "chatgpt", "gpt"): ("챗GPT", "https://chatgpt.com"),
+    ("클로드", "claude"): ("클로드", "https://claude.ai"),
+    ("코파일럿", "copilot"): ("코파일럿", "https://copilot.microsoft.com"),
+    ("퍼플렉시티", "perplexity"): ("퍼플렉시티", "https://www.perplexity.ai"),
+    ("노션", "notion"): ("노션", "https://www.notion.so"),
+    ("파파고", "papago"): ("파파고", "https://papago.naver.com"),
+    ("구글드라이브", "드라이브", "googledrive"): ("구글 드라이브", "https://drive.google.com"),
+}
+
+
+def open_web_fallback(query: str, dry_run: bool) -> int | None:
+    """The service's web page when the name is a known web service and no installed app matched; None otherwise."""
+    low = re.sub(r"\s+", "", query.lower())
+    low = _WEB_FILLER.sub("", low)
+    for names, (display, url) in WEB_FALLBACK.items():
+        if any(low == n or low.startswith(n) for n in names):
+            if dry_run:
+                print(f"[dry-run] {display} -> {url} (설치된 앱이 없어서 웹으로)")
+                return 0
+            _open_web(url)
+            print(f"{display}는 이 PC에 앱이 없어서 웹으로 열었어요.")
+            return 0
+    return None
+
+
 _WEB_FILLER = re.compile(r"(에서|으로|로|좀|틀어|켜|열어|보여|검색|찾아|줘|주세요|영상|동영상|사이트|홈페이지|들어가)+")
 
 
@@ -507,6 +536,9 @@ def open_app(query: str, dry_run: bool = False) -> int:
                     near.append(c[0])
                 if len(near) == 3:
                     break
+            web = open_web_fallback(query, dry_run)
+            if web is not None:
+                return web
             print(f"'{query}'와 맞는 앱을 이 PC에서 찾지 못했어요. 비슷한 설치된 앱: {', '.join(near)}")
             return 1
     # the same app seen twice (built-in + its Start-menu entry, a game + its shortcut): keep the better one
