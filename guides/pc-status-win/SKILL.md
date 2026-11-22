@@ -3,7 +3,7 @@ name: pc-status-win
 description: (윈도우) 컴퓨터 상태·사양 브리핑, 업그레이드·램 증설·호환(DDR5 등) 판단
 version: 1.0.0
 platforms: [windows]
-triggers: (컴퓨터|PC|피씨|시스템|내\s?컴).*(상태|사양|스펙|브리핑|어때)|업그레이드|DDR\d|램\s?(추가|증설|업그레이드)|메인보드|마더보드
+triggers: (컴퓨터|PC|피씨|시스템|내\s?컴).*(상태|사양|스펙|브리핑|어때)|사양|스펙|업그레이드|DDR\d|램\s?(추가|증설|업그레이드)|메인보드|마더보드
 ---
 순서:
 1. terminal: `powershell -NoProfile -ExecutionPolicy Bypass -File "C:/Users/incho/Documents/Hermes_Workspace/pc_helper.ps1" -Mode sysinfo` (메모리를 많이 쓰는 프로그램이 궁금하면 `-Mode topmem`)

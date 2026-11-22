@@ -3,7 +3,7 @@ name: pc-status
 description: 컴퓨터 상태·사양 브리핑, 업그레이드·램 증설·호환(DDR5 등) 판단
 version: 1.0.0
 platforms: [linux]
-triggers: (컴퓨터|PC|피씨|시스템|내\s?컴).*(상태|사양|스펙|브리핑|어때)|업그레이드|DDR\d|램\s?(추가|증설|업그레이드)|메인보드|마더보드
+triggers: (컴퓨터|PC|피씨|시스템|내\s?컴).*(상태|사양|스펙|브리핑|어때)|사양|스펙|업그레이드|DDR\d|램\s?(추가|증설|업그레이드)|메인보드|마더보드
 ---
 순서:
 1. terminal: `/usr/bin/python3 /home/dan/Hermes_Workspace/pc_helper_linux.py -Mode sysinfo`
