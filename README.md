@@ -93,7 +93,13 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 - 점검: `escalation_e2e.py` — 음성 앱과 같은 API로 3턴 왕복(선택→승인→해결)을 실행
 
 ## 파일
-- `hermes_voice.py` — 앱 본체
+- `hermes_voice.py` — 앱 본체(`HermesVoice`와 `main`). 2026-11-22에 5,900줄에서 나눔 — 나머지는 아래 파일에 있고, `hermes_voice`가
+  모든 이름을 다시 내보내서 `hermes_voice.X`로 쓰던 점검 스크립트는 그대로 됨(`hv.cached_speech`·`hv.transcribe`를 바꿔 끼우는 것도)
+  - `hv_config.py` 공용 import·경로·설정(`DEFAULTS`/`CONFIG`)·로그 / `hv_state.py` 상태·배경 작업(`Job`)
+  - `hv_audio.py` 말소리 감지(Silero)·내 목소리 확인(`SpeakerID`)·에코 제거·리샘플 / `hv_asr.py` 음성 인식·두 번째 듣기·잘못 들은 말 고침
+  - `hv_tts.py` 말하기(읽을 글 다듬기, 숫자 읽기, 목소리, 고정 문장, 문장 나누기)
+  - `hv_understand.py` 사용자 말 알아듣기(승인, 볼륨·목소리·메모·모델 명령, 바로 하는 PC 명령, 말 정리, 그만·정정·TV·끼어들기)
+  - `hv_actions.py` 상위 모델에 넘기기, 오류 설명, PC 문제 가이드·정답 가이드, 증시 명령 / `hv_ui.py` 트레이·말풍선·스트라타 켜고 끄기
 - `HermesVoice.vbs` — 콘솔 없이 실행 (시작프로그램에 `Hermes Voice.lnk` 바로가기 등록됨)
 - `config.json` (선택) — 기본값 덮어쓰기. 예: `{"hotkey": "f9", "followup_sec": 10, "wake_threshold": 0.5}`
 - `selftest.py` — 마이크/스피커 없이 파이프라인 점검
