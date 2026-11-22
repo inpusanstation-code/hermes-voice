@@ -334,6 +334,29 @@ def _load_16k(path: str):
     return audio
 
 
+_LEARNED_FIXES = Path(__file__).resolve().parent / "learned" / "asr_fixes.json"
+_learned_words: tuple[float, list[str]] = (-1.0, [])
+
+
+def asr_hotwords(cfg: dict, limit: int = 60) -> str:
+    """The hint list for Whisper: linux_asr_hotwords plus the right words of the fix rules the nightly run learned
+    (learned/asr_fixes.json, shared with Windows; mostly from the user's own '…가 아니라 …' corrections). The rules
+    fix the text afterwards, the hint helps it hear right in the first place. Empty config = no hints at all."""
+    global _learned_words
+    base = (cfg.get("linux_asr_hotwords") or "").split()
+    if not base:
+        return ""
+    try:
+        mt = _LEARNED_FIXES.stat().st_mtime
+        if mt != _learned_words[0]:
+            rules = json.loads(_LEARNED_FIXES.read_text(encoding="utf-8"))
+            _learned_words = (mt, [w for r in rules for w in str(r.get("right", "")).split() if 2 <= len(w) <= 20])
+    except (OSError, ValueError):
+        _learned_words = (-1.0, [])
+    words = list(dict.fromkeys(base + _learned_words[1]))
+    return " ".join(words[:limit])
+
+
 def linux_transcribe(path: str, model: str, cfg: dict) -> str:
     """Same contract as the hex CLI: text, or RuntimeError('no speech') when nothing was said."""
     size = whisper_size(model, cfg)
@@ -341,7 +364,7 @@ def linux_transcribe(path: str, model: str, cfg: dict) -> str:
     segments, _info = wm.transcribe(_load_16k(path), language=cfg.get("language", "ko"), beam_size=int(cfg.get("linux_asr_beam", 1)),
                                     vad_filter=False, condition_on_previous_text=False,
                                     initial_prompt=cfg.get("linux_asr_prompt") or None,
-                                    hotwords=cfg.get("linux_asr_hotwords") or None)   # words the user says often
+                                    hotwords=asr_hotwords(cfg) or None)   # words the user says often
     parts = []
     for seg in segments:
         if seg.no_speech_prob > 0.75 and seg.avg_logprob < -0.8:
