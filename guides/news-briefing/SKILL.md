@@ -2,7 +2,7 @@
 name: news-briefing
 description: 뉴스·이슈 브리핑 (정치, 경제, 업계, 특정 회사 소식) — 검색해서 세 가지로 말하기
 version: 1.0.0
-platforms: [linux]
+platforms: [windows, linux]
 triggers: ^(?!.*(컴퓨터|PC|피씨|시스템|내\s?컴|게임)).*(뉴스|소식|이슈|브리핑|근황|동향)
 ---
 미국 증시 요청이면 앱 메모의 증시 명령이 먼저다(그 메모대로 하고 이 가이드는 말하기 규칙만 따른다).

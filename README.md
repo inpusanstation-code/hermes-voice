@@ -135,6 +135,11 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 - 지금 있는 것: `youtube-play`(채널·최신 영상·숏츠·재생·끄기), `news-briefing`, `weather`, `place-recommend`(지도 검색),
   `installed-games`(목록·용량), `pc-status`(상태·업그레이드, 이 PC 메인보드 사양), `what-i-can-do`, `linux-no-sound`,
   `linux-network`, `linux-disk-space`(⚠ 단계는 먼저 묻기)
+- **윈도우판(2026-11-22):** `youtube-play-win`, `installed-games-win`, `place-recommend-win`, `pc-status-win`(`platforms: [windows]`) —
+  명령은 지난 윈도우 대화에서 실제로 성공한 것만(`pc_helper.ps1 -Mode open/close/sysinfo/games/size/…`, Hermes 파이썬의
+  `korea_map_helper.py`). 명령이 없는 `news-briefing`·`weather`·`what-i-can-do`는 두 OS 공용. 소리·인터넷·디스크 같은 PC 문제는 윈도우
+  명령을 여기서 확인할 수 없어서 안 씀(윈도우에서는 예전처럼 `ask-claude-new-guide`). **윈도우 앱이 이 기능(`task_guides`)이 들어간
+  코드로 올라가야 붙는다** — 윈도우 사본은 11-19 커밋(193c57e)에 머물러 있음
 - 효과(같은 질문, 가이드 없이 → 있게): 게임 용량 윈도우 명령으로 실패 36초 → "5.5기가예요" 5초, "뭐 할 수 있어"가 내부 기능 나열 →
   자연스러운 소개, 맛집 도구 한 번 줄고 주소 안 읽음, DDR5 판단에 메인보드 확인·최대 128기가, 날씨는 페이지를 안 열어 13초
 - 시험: `guide_eval.py "질문" …` / `guide_eval.py --no-guides "질문"` (소리 끈 실제 경로, 세션 `voice-test-…`)

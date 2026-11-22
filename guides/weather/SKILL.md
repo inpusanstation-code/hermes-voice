@@ -2,7 +2,7 @@
 name: weather
 description: 날씨·기온·비/눈 예보
 version: 1.0.0
-platforms: [linux]
+platforms: [windows, linux]
 triggers: (날씨|기온|몇\s?도|추워|더워|비\s?(와|오|올)|눈\s?(와|오|올)|우산|미세\s?먼지)
 ---
 순서:
