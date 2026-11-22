@@ -271,7 +271,10 @@ DEFAULTS = {
                      "부품마다 이름과 가격을 말하고 마지막에 합계를 말해. 해 주겠다고 말했으면 같은 답 안에서 바로 도구를 써서 "
                      "끝까지 해. '짜드리겠습니다', '확인 중입니다'로 답을 끝내지 마. "
                      "제품 모델명의 숫자(RTX 4060, DDR5, i7-14700 같은)는 한글로 풀지 말고 아라비아 숫자 그대로 써.]"),
-    "max_spoken_sentences": 12,     # a longer answer stops here: '계속' / '더 말해 줘' reads the rest
+    # 0 = no limit (2026-11-22): stopping at 12 sentences to say "계속이라고 말해 주세요" was the "계속 끊고 계속 할지
+    # 물어보고" the user complained about (11-14). The user cuts in whenever they want instead. N > 0 brings it back.
+    "max_spoken_sentences": 0,
+    "heard_lag_sec": 0.3,           # speaker/TV delay: the user has heard this much less than what was written out
     "more_prompt": "내용이 더 있는데, 듣고 싶으시면 계속이라고 말해 주세요.",
     "system_prompt": (
         "지금은 음성 대화다. 사용자의 말은 음성 인식 결과라 오타나 잘못 들은 단어가 있을 수 있으니 의도를 추론하라. "
@@ -1218,6 +1221,25 @@ def fix_names(text: str) -> str:
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 
 
+def spoken_limit() -> int:
+    """Sentences spoken before stopping with the 'more' prompt; 0 in config = no limit."""
+    return CONFIG.get("max_spoken_sentences") or 10 ** 9
+
+
+def cut_heard(sentence: str, frac: float) -> tuple[str, str]:
+    """Split a sentence at the point the user had heard when they cut in (frac of its audio), on a word boundary:
+    (heard, not heard). Korean TTS time is close enough to proportional to the characters for this."""
+    k = int(len(sentence) * max(0.0, min(1.0, frac)))
+    if k <= 0:
+        return "", sentence
+    if k >= len(sentence):
+        return sentence, ""
+    sp = sentence.rfind(" ", 0, k + 1)
+    if sp <= 0:                                   # not even the first word was finished
+        return "", sentence
+    return sentence[:sp].rstrip(" ,"), sentence[sp:].lstrip()
+
+
 def speakable(text: str) -> str:
     text = fix_names(text)
     # the local 9B sometimes slips a Chinese character into Korean ('잘動하고'): the voice would read it as noise
@@ -1499,13 +1521,27 @@ class HermesVoice:
     def show(self, who: str, text: str) -> None:
         self.ui_q.put(("line", who, text))
 
+    def heard_so_far(self, ctx: dict) -> tuple[str, str]:
+        """(what the user has heard of this answer, the not-yet-heard rest of the sentence playing now). The
+        sentence being played (or paused while the user talks) counts only up to where playback had got to."""
+        said = list(ctx.get("said") or [])
+        rest = ctx.get("unheard", "")
+        if said and self.play_lock.locked() and not rest:   # mid-sentence right now
+            heard, rest = cut_heard(said[-1], getattr(self, "play_frac", 1.0))
+            said[-1:] = [heard] if heard else []
+        return " ".join(said)[-300:], rest
+
     def play(self, pcm: np.ndarray) -> bool:
         """Blocking playback at the assistant's own volume (system volume untouched); stops on interrupt."""
         pcm = apply_volume(pcm, CONFIG["tts_volume"])
         step = TTS_RATE // 10
         try:
             with self.play_lock, sd.OutputStream(samplerate=TTS_RATE, channels=1, dtype="int16") as out:
+                self.play_frac = 1.0
+                lag = int(CONFIG.get("heard_lag_sec", 0.3) * TTS_RATE)
                 for i in range(0, len(pcm), step):
+                    if self.hold.is_set() or self.interrupt.is_set():   # where the user stopped listening
+                        self.play_frac = max(0, i - lag) / max(1, len(pcm))
                     while self.hold.is_set() and not self.interrupt.is_set():
                         time.sleep(0.02)                     # paused while the user talks over us
                     if self.interrupt.is_set():
@@ -1776,10 +1812,11 @@ class HermesVoice:
             if decision == "interrupt":
                 ctx = self.turn_ctx
                 if ctx and still_talking:
-                    said = " ".join(ctx["said"])[-300:]
+                    said, unheard = self.heard_so_far(ctx)
                     self.barge_note = (
                         f"[음성 앱 메모: 사용자가 직전 요청 '{ctx['request'][:200]}'에 대한 답을 "
                         + (f"듣다가 '{said}'까지 들은 시점에 끼어들었다. " if said else "기다리던 중(아직 답 전) 끼어들었다. ")
+                + (f"그 문장의 뒷부분 '{unheard[:120]}'은 못 들었다. " if unheard else "")
                         + "이번 말이 정정·추가 조건이면 반영해서 다시 답하고, 새 질문이면 그것에 답해라. "
                           "이미 말한 내용은 반복하지 마라.]")
                 self.show("나", text)
@@ -2127,10 +2164,11 @@ class HermesVoice:
             self.text_q.put(text)
             return
         if ctx:
-            said = " ".join(ctx["said"])[-300:]
+            said, unheard = self.heard_so_far(ctx)
             self.barge_note = (
                 f"[음성 앱 메모: 사용자가 직전 요청 '{ctx['request'][:200]}'에 대한 답을 "
                 + (f"듣다가 '{said}'까지 들은 시점에 끼어들었다. " if said else "기다리던 중(아직 답 전) 끼어들었다. ")
+                + (f"그 문장의 뒷부분 '{unheard[:120]}'은 못 들었다. " if unheard else "")
                 + "이번 말이 정정·추가 조건이면 반영해서 다시 답하고, 새 질문이면 그것에 답해라. "
                   "이미 말한 내용은 반복하지 마라.]")
         self.input_status("↪ 끼어들기 — 이 말에 답할게요")
@@ -2488,8 +2526,8 @@ class HermesVoice:
                     self.resume = None
                     self.cancel_jobs("not called")
                     self.say("아, 티비 소리였네요. 이어서 말할게요.")
-                    chunk = res["unsaid"][:CONFIG["max_spoken_sentences"]]
-                    self.more = res["unsaid"][CONFIG["max_spoken_sentences"]:]
+                    chunk = res["unsaid"][:spoken_limit()]
+                    self.more = res["unsaid"][spoken_limit():]
                     for s in chunk:
                         self.say(s)
                     if self.more:
@@ -2536,8 +2574,8 @@ class HermesVoice:
                     continue
                 follow = followup_kind(text)
                 if self.more and (is_more_command(text) or follow):   # '계속' -> the next part of the long answer
-                    chunk, self.more = self.more[:CONFIG["max_spoken_sentences"]], \
-                        self.more[CONFIG["max_spoken_sentences"]:]
+                    chunk, self.more = self.more[:spoken_limit()], \
+                        self.more[spoken_limit():]
                     for s in chunk:
                         self.say(s)
                     if self.more:
@@ -3167,8 +3205,10 @@ class HermesVoice:
                 s = guard.check(s)
                 if not s:
                     return
-            if voice["spoken_n"] < CONFIG["max_spoken_sentences"] and not self.more:
+            if voice["spoken_n"] < spoken_limit() and not self.more:
                 voice["spoken_n"] += 1
+                if self.turn_ctx is not None:
+                    self.turn_ctx.setdefault("queued", []).append(s)   # resume after a cut-in works from this list
                 sentences.put(s)
             else:
                 self.more.append(s)
@@ -3229,9 +3269,20 @@ class HermesVoice:
                     first_audio["t"] = time.time() - t0
                 if not self.barge_judging:
                     self.set_state(SPEAKING)
-                if s not in voice["filler_lines"]:
+                spoken = s not in voice["filler_lines"]
+                if spoken:
                     self.turn_ctx["said"].append(s)
-                self.play(pcm)
+                    self.turn_ctx["started"] = self.turn_ctx.get("started", 0) + 1
+                if not self.play(pcm) and spoken and self.turn_ctx:
+                    # cut in mid-sentence: it counts as heard only up to where the user stopped listening
+                    heard, rest = cut_heard(s, getattr(self, "play_frac", 1.0))
+                    if heard:
+                        self.turn_ctx["said"][-1] = heard
+                        self.turn_ctx["unheard"] = rest
+                    else:
+                        self.turn_ctx["said"].pop()
+                        self.turn_ctx["started"] -= 1
+                    log.info("cut in mid-sentence: heard %r | not heard %r", heard[-40:], rest[:40])
                 voice["last"] = time.time()
                 if sentences.empty() and pcm_q.empty():
                     self.set_state(THINKING)
@@ -3452,9 +3503,14 @@ class HermesVoice:
             resumable, self.resume_ok = getattr(self, "resume_ok", False), False
             if resumable and self.interrupt.is_set() and full and self.turn_ctx:
                 n_said = len(self.turn_ctx["said"])
-                parts = [s for s in re.split(r"(?<=[.?!])\s+", drop_plan_talk(speakable(full))) if s.strip()]
-                if n_said and parts[n_said:] and (not fresh or n_said >= 2):
-                    self.resume = {"t": time.time(), "unsaid": parts[n_said:]}
+                queued = self.turn_ctx.get("queued")
+                if queued:                                  # what was really queued (after the guard), from the cut
+                    rest = self.turn_ctx.get("unheard")
+                    unsaid = ([rest] if rest else []) + queued[self.turn_ctx.get("started", n_said):]
+                else:
+                    unsaid = [s for s in re.split(r"(?<=[.?!])\s+", drop_plan_talk(speakable(full))) if s.strip()][n_said:]
+                if n_said and unsaid and (not fresh or n_said >= 2):
+                    self.resume = {"t": time.time(), "unsaid": unsaid}
             self.turn_ctx = None
             # '크롬을 켜드릴게요.' and the turn ends without any tool: an announcement, not an action
             self.promised_only = bool(not self.interrupt.is_set() and not error_reply and voice["tool_calls"] == 0
@@ -3713,7 +3769,7 @@ class HermesVoice:
         for s in pop_sentences(answer, final=True)[0]:
             if _PLAN_TALK.search(s):
                 continue
-            if spoken >= CONFIG["max_spoken_sentences"]:
+            if spoken >= spoken_limit():
                 self.more.append(s)
                 continue
             self.say(s)
