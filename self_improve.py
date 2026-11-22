@@ -324,6 +324,35 @@ def collect_9b_failures(pc, dry: bool) -> dict:
     return {"turns": int(m.group(1)), "failures": int(m.group(2))}
 
 
+def timing_summary(since: float) -> dict:
+    """Where the day's turns spent their time (logs/turns.jsonl, one line per turn). Medians in seconds; the three
+    slowest with their stages. The wait for the real answer is first_answer_audio (first_audio is the filler)."""
+    rows = []
+    try:
+        with (APP_DIR / "logs" / "turns.jsonl").open(encoding="utf-8") as f:
+            for l in f:
+                try:
+                    r = json.loads(l)
+                except ValueError:
+                    continue
+                if time.mktime(time.strptime(r["at"], "%Y-%m-%d %H:%M:%S")) >= since and not r.get("interrupted"):
+                    rows.append(r)
+    except OSError:
+        return {"turns": 0}
+    if not rows:
+        return {"turns": 0}
+
+    def med(key):
+        v = sorted(r[key] for r in rows if isinstance(r.get(key), (int, float)))
+        return round(v[len(v) // 2], 1) if v else None
+    slow = sorted(rows, key=lambda r: -(r.get("first_answer_audio") or r.get("total") or 0))[:3]
+    return {"turns": len(rows), "first_answer_audio": med("first_answer_audio"), "total": med("total"),
+            "asr": med("asr"), "tool_sec": med("tool_sec"), "tts": med("tts"),
+            "slowest": [{"request": r["request"][:60], "model": r.get("model"), "wait": r.get("first_answer_audio"),
+                         "total": r.get("total"), "before_first_tool": (r["tools"][0]["at"] if r.get("tools") else None),
+                         "tools": [f"{t['tool']} {t['sec']}s" for t in r.get("tools", [])]} for r in slow]}
+
+
 def current_adapter(pc) -> str:
     """The adapter the 9B server loads (ADAPTER in new-model's serve_conductor.py), e.g. 'conductor_v2'."""
     try:
@@ -475,12 +504,23 @@ def run(dry: bool) -> dict:
 
     # 3. the local 9B's mistakes -> new-model's training material (appends only, so a dry run skips it)
     collected = collect_9b_failures(hv.pc, dry)
-    entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "dry": dry, "changes": changes, "nine_b": collected,
+    # 4. where the day's turns spent their time (read only)
+    timing = timing_summary(since)
+    if timing.get("turns"):
+        say(f"timing: {timing['turns']} turns, answer heard after {timing['first_answer_audio']}s (median), "
+            f"total {timing['total']}s; ASR {timing['asr']}s, tools {timing['tool_sec']}s, TTS {timing['tts']}s")
+        for r in timing["slowest"]:
+            say(f"  slow: {r['wait']}s / {r['total']}s [{r['model']}] before 1st tool {r['before_first_tool']}s, "
+                f"tools {r['tools']} | {r['request']}")
+    entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "dry": dry, "changes": changes, "nine_b": collected, "timing": timing,
              "summary": ("어젯밤 학습으로 " + ", ".join(summary) + "을(를) 추가하거나 고쳤어요.") if summary
              else "어젯밤 학습에서는 바꿀 만한 게 없었어요.",
              "backup": f"backups/{stamp}" if not dry else None}
     if collected.get("failures"):
         entry["summary"] += f" 로컬 9B 답 {collected['turns']}개 중에 고칠 점이 있는 {collected['failures']}개를 학습 자료로 모았어요."
+    if timing.get("turns") and timing.get("first_answer_audio") is not None:
+        entry["summary"] += (f" 어제 대화 {timing['turns']}번은 대답이 들리기 시작할 때까지 보통 "
+                             f"{round(timing['first_answer_audio'])}초 걸렸어요.")
     if not dry:
         if not changes:
             shutil.rmtree(backup, ignore_errors=True)

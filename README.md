@@ -99,6 +99,10 @@ Hermes가 해결 못 하는 문제나 "클로드한테 넘겨"라고 하면, Her
 - `selftest.py` — 마이크/스피커 없이 파이프라인 점검
 - `live_test.py "질문"` — F8 누르고 가상 케이블로 질문을 말해 실제 경로 점검
 - `logs/hermes-voice.log` — 단계별 시간(ASR, 첫 음성까지, 전체)
+- `logs/turns.jsonl` (2026-11-22) — 차례마다 한 줄: 음성 인식·말 정리 시간, Hermes 첫 글자까지, **진짜 답이 들리기 시작할 때까지**
+  (`first_answer_audio` — 예전 로그의 '첫 음성'은 "확인해 볼게요" 같은 기다림 말이라 늘 4초 안팎), 도구마다 언제 시작해 몇 초,
+  음성 만들기 합, 모델, 끊겼는지. 밤샘 개선이 하루치를 요약(중간값, 가장 느린 셋과 그 이유)해 아침 보고에 "대답이 들리기 시작할 때까지
+  보통 N초"로 넣음. 시험 실행(`guide_eval.py` 등)은 `turns-test.jsonl`
 - `hermes_workspace/` — Hermes 스킬이 쓰는 PC 조작 스크립트의 **사본** (실제로 쓰는 건
   `C:\Users\incho\Documents\Hermes_Workspace\`에 있는 원본). 앱의 바로 실행(열기/닫기/유튜브 채널/최신 동영상)과
   Hermes 둘 다 이 스크립트를 부른다

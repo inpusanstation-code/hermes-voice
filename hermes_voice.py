@@ -2051,6 +2051,7 @@ class HermesVoice:
         if seg.get("early_stopped") and (barge_intent(text) == "stop" or tail_stop(text)) and not is_not_called(text):
             log.info("ASR (already stopped early): %s", text)
             return
+        self.last_asr = (round(time.time() - t, 2), round(len(audio) / ENGINE_RATE, 1))
         log.info("ASR %.1fs (%.1fs audio)%s: %s", time.time() - t, len(audio) / ENGINE_RATE,
                  " [over the app]" if busy or seg.get("busy_at_start") else "", text)
         save_utterance(raw, text, "over" if busy else "")
@@ -2369,6 +2370,7 @@ class HermesVoice:
             self.set_state(THINKING, "💭 받아 적는 중…")
             t = time.time()
             text = transcribe(audio)
+            self.last_asr = (round(time.time() - t, 2), round(len(audio) / ENGINE_RATE, 1))
             log.info("ASR %.1fs (%.1fs audio)%s: %s", time.time() - t, len(audio) / ENGINE_RATE,
                      " [barge-in]" if barged else "", text)
             save_utterance(raw, text)
@@ -2634,6 +2636,7 @@ class HermesVoice:
                         t = time.time()
                         self.input_status("✏️ 말한 내용 정리하는 중…")
                         refined = refine.refine(text, timeout=CONFIG["refine_timeout_sec"])
+                        self.last_refine = round(time.time() - t, 2)
                         log.info("refine %.1fs: %r -> %r", time.time() - t, text, refined)
                         if refined:
                             request = refined
@@ -3186,6 +3189,7 @@ class HermesVoice:
         pcm_q: queue.Queue = queue.Queue(maxsize=3)
         first_audio = {"t": None}
         # progress lines: "last" = when something was last spoken/queued; generic fillers fill silences
+        stages = {"first_text": None, "first_answer_audio": None, "tools": [], "tts": 0.0}   # -> logs/turns.jsonl
         voice = {"last": t0, "fillers": 0, "answering": False, "tools": set(), "prev": "", "filler_lines": set(),
                  "spoken_n": 0, "tool_calls": 0, "progress": t0, "noticed": False}
         self.stalled = False
@@ -3262,7 +3266,10 @@ class HermesVoice:
                     continue
                 self.remember_spoken(s)
                 try:
-                    pcm_q.put((s, cached_speech(s)))
+                    tt = time.time()
+                    pcm = cached_speech(s)
+                    stages["tts"] += time.time() - tt
+                    pcm_q.put((s, pcm))
                 except Exception:
                     log.exception("TTS failed for: %s", s)
             pcm_q.put(None)
@@ -3274,6 +3281,9 @@ class HermesVoice:
                     continue
                 if first_audio["t"] is None:
                     first_audio["t"] = time.time() - t0
+                if stages["first_answer_audio"] is None and s not in voice["filler_lines"]:
+                    stages["first_answer_audio"] = time.time() - t0       # the real answer, not '확인해 볼게요'
+
                 if not self.barge_judging:
                     self.set_state(SPEAKING)
                 spoken = s not in voice["filler_lines"]
@@ -3363,6 +3373,13 @@ class HermesVoice:
             for kind, payload in events():
                 voice["progress"] = time.time()
                 voice["in_tool"] = kind == "tool"
+                if stages["tools"] and stages["tools"][-1]["sec"] is None:     # the last tool ended here
+                    stages["tools"][-1]["sec"] = round(time.time() - t0 - stages["tools"][-1]["at"], 1)
+                if kind == "tool":
+                    stages["tools"].append({"tool": str(payload.get("tool") or payload.get("name") or "?")[:40],
+                                            "at": round(time.time() - t0, 1), "sec": None})
+                elif kind == "text" and stages["first_text"] is None:
+                    stages["first_text"] = time.time() - t0
                 if kind == "text":
                     payload = take_tidy(payload)
                     if not payload:
@@ -3528,7 +3545,32 @@ class HermesVoice:
                     self.show("Hermes", shown)
             log.info("turn: first audio %.1fs, total %.1fs, %d chars | %s",
                      first_audio["t"] or -1, time.time() - t0, len(full), speakable(full)[:200])
+            self.record_turn(text, session_id, t0, stages, first_audio["t"], full)
         return full
+
+    def record_turn(self, text: str, session_id: str, t0: float, stages: dict, first_audio, full: str) -> None:
+        """One line per turn in logs/turns.jsonl: where the time went (2026-11-22). The old log only had 'first
+        audio', which is the filler line ('확인해 볼게요', always ~4 s), not the answer."""
+        try:
+            for t in stages["tools"]:
+                if t["sec"] is None:
+                    t["sec"] = round(time.time() - t0 - t["at"], 1)
+            vm = getattr(self, "model_override", None) or CONFIG.get("voice_model") or {}
+            row = {"at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)), "session": session_id[-12:],
+                   "model": vm.get("tag") or vm.get("model") or "hermes", "request": text.split("[")[0].strip()[:120],
+                   "asr": (getattr(self, "last_asr", None) or (None,))[0], "refine": getattr(self, "last_refine", None),
+                   "first_text": round(stages["first_text"], 1) if stages["first_text"] is not None else None,
+                   "first_answer_audio": round(stages["first_answer_audio"], 1)
+                   if stages["first_answer_audio"] is not None else None,
+                   "first_audio": round(first_audio, 1) if first_audio is not None else None,
+                   "total": round(time.time() - t0, 1), "tools": stages["tools"],
+                   "tool_sec": round(sum(t["sec"] or 0 for t in stages["tools"]), 1), "tts": round(stages["tts"], 1),
+                   "chars": len(full), "interrupted": self.interrupt.is_set(), "background": bool(self.detached)}
+            self.last_asr, self.last_refine = None, None
+            with (APP_DIR / "logs" / ("turns.jsonl" if _LIVE else "turns-test.jsonl")).open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:
+            log.exception("turn record failed")
 
     def offer_escalation(self, request: str, error: object) -> str:
         """After explaining an error: with a preset (tray › 에러 해결 기본값) announce the hand-over and queue it
