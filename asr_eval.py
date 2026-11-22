@@ -40,7 +40,8 @@ HOTWORDS = ("미국 증시 앤트로픽 나스닥 코스피 코스닥 엔비디�
 SETTINGS = {"before (beam 1)": {"linux_asr_beam": 1, "linux_asr_hotwords": ""}, "beam 5": {"linux_asr_beam": 5, "linux_asr_hotwords": ""},
             "hints": {"linux_asr_hotwords": HOTWORDS, "linux_asr_beam": 1},
             "hints + beam 5": {"linux_asr_hotwords": HOTWORDS, "linux_asr_beam": 5}}
-OUT = os.path.join(tempfile.gettempdir(), "hermes-asr-eval")
+# the clips are made once and kept: the TTS voice comes out a little different every time, and so did the scores
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "asr_eval_clips")
 
 
 def norm(s: str) -> str:
@@ -70,18 +71,29 @@ def to16k(pcm: np.ndarray, rate: int) -> np.ndarray:
 
 
 def noise_bed() -> np.ndarray:
+    """Real TV noise from the phone mic. Saved once next to the app (asr_eval_noise.npy) so later runs use the same
+    noise: new TV clips keep arriving in logs/utterances, and a different bed moved the numbers (2.8% -> 3.7%)."""
+    keep = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "asr_eval_noise.npy")
+    if os.path.exists(keep):
+        return np.load(keep)
     parts = []
     for f in sorted(glob.glob("logs/utterances/*wake-tv*.wav"))[:12]:
         with wave.open(f) as w:
             x = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32)
             parts.append(to16k(x, w.getframerate()) if w.getframerate() != 16000 else x)
-    return np.concatenate(parts) if parts else np.zeros(16000 * 30, np.float32)
+    bed = np.concatenate(parts) if parts else np.zeros(16000 * 30, np.float32)
+    np.save(keep, bed.astype(np.float32))
+    return bed
 
 
 def make_synth() -> list[tuple[str, bool, str, str]]:
     os.makedirs(OUT, exist_ok=True)
     bed, out, rng = noise_bed(), [], np.random.default_rng(0)
     for k, (text, hot) in enumerate(HOT):
+        paths = [os.path.join(OUT, f"s{k:02d}-{snr}db.wav") for snr in (10, 5)]
+        if all(os.path.exists(p) for p in paths):
+            out += [(text, hot, f"{snr}dB", p) for snr, p in zip((10, 5), paths)]
+            continue
         clean = to16k(hv.cached_speech(text), hv.TTS_RATE)
         clean = np.concatenate([np.zeros(4000), clean, np.zeros(4000)])
         for snr in (10, 5):
