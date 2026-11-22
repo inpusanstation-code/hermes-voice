@@ -275,6 +275,13 @@ DEFAULTS = {
     # 물어보고" the user complained about (11-14). The user cuts in whenever they want instead. N > 0 brings it back.
     "max_spoken_sentences": 0,
     "heard_lag_sec": 0.3,           # speaker/TV delay: the user has heard this much less than what was written out
+    # Linux speech recognition (2026-11-22, asr_eval.py): words the user says often as a hint + beam 5. On 48 noisy
+    # clips with a known answer: errors on these words 2.8% -> 1.1% ('리몰드' -> '림월드'), other sentences the same,
+    # 0.24 -> 0.26 s. On the user's own clips: '무엇을 도와드릴까요? 오늘의 소식을' -> '미국 증시 오늘 소식을',
+    # '미 증시 불편하러' -> '브리핑하라고'. Add a word here when it keeps being misheard.
+    "linux_asr_beam": 5,
+    "linux_asr_hotwords": ("미국 증시 앤트로픽 나스닥 코스피 코스닥 엔비디아 위폴 슈카월드 림월드 데이브 더 다이버 스트라타 "
+                           "헤르메스 오마치 수영구 광안리 돼지국밥 클로드 오퍼스 소네트 하이쿠 브리핑"),
     "more_prompt": "내용이 더 있는데, 듣고 싶으시면 계속이라고 말해 주세요.",
     "system_prompt": (
         "지금은 음성 대화다. 사용자의 말은 음성 인식 결과라 오타나 잘못 들은 단어가 있을 수 있으니 의도를 추론하라. "

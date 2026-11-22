@@ -340,7 +340,8 @@ def linux_transcribe(path: str, model: str, cfg: dict) -> str:
     wm = _whisper_model(size, cfg)
     segments, _info = wm.transcribe(_load_16k(path), language=cfg.get("language", "ko"), beam_size=int(cfg.get("linux_asr_beam", 1)),
                                     vad_filter=False, condition_on_previous_text=False,
-                                    initial_prompt=cfg.get("linux_asr_prompt") or None)
+                                    initial_prompt=cfg.get("linux_asr_prompt") or None,
+                                    hotwords=cfg.get("linux_asr_hotwords") or None)   # words the user says often
     parts = []
     for seg in segments:
         if seg.no_speech_prob > 0.75 and seg.avg_logprob < -0.8:

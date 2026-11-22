@@ -189,6 +189,13 @@ bash linux/install.sh
  "linux_asr_device": "auto", "linux_asr_compute_type": "int8", "linux_asr_compute_type_gpu": "int8_float16"}
 ```
 - `linux_asr_model`: 1차 인식 (빠름 `base`/`small`, 정확 `medium`/`large-v3-turbo`), `linux_asr_model_second`: 명령어 재확인용
+- **자주 하는 말 힌트 + beam 5 (2026-11-22, 기본값):** `linux_asr_hotwords`(미국 증시, 앤트로픽, 위폴, 림월드, 수영구, 스트라타 …),
+  `linux_asr_beam` 5. `asr_eval.py`(앱 목소리로 만든 정답 있는 문장 + 휴대폰 마이크로 녹음된 실제 TV 소리, 10·5 dB, 48개 /
+  `--real`이면 저장된 실제 요청 21개도 나란히): 자주 하는 말 오류 2.8% → 1.1%('리몰드' → '림월드'), 다른 문장은 그대로(2.0%,
+  '일곱 시'→'7시'뿐), 0.24 → 0.26초. 실제 녹음: '무엇을 도와드릴까요? 오늘의 소식을' → '미국 증시 오늘 소식을', '미 증시 불편하러'
+  → '브리핑하라고'. 나빠진 것 하나('네가 대답하는' → '뭐가 대답하는'). 'TV'를 '티비'로 적게 되는데 앱의 TV 말 처리는 둘 다 됨.
+  잘못 듣는 말이 생기면 그 낱말을 힌트에 넣고 `asr_eval.py`로 다시 확인. (예전 15초짜리 인식은 GPU 경쟁이 아니라 큰 모델을 GPU로
+  옮기기 전 작은 모델이 소음에서 같은 말을 되풀이한 것 — 옮긴 뒤로는 0.1~0.5초)
 - `linux_asr_device`: 기본 `auto` = NVIDIA GPU가 있으면 GPU, 안 되면 CPU (`cpu`로 고정 가능). RTX 3060에서 재확인(large-v3-turbo)
   5초 → 0.3초, 1차(small) 1.3초 → 0.15초. Arch는 CUDA 13이라 faster-whisper가 찾는 CUDA 12 라이브러리를 venv에 pip로 둠
   (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`, requirements-linux.txt에 있음). 앱이 미리 불러 와서 LD_LIBRARY_PATH는 필요 없음
