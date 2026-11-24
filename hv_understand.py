@@ -501,6 +501,8 @@ _QUICK = re.compile(rf"^(?P<name>[가-힣A-Za-z0-9][가-힣A-Za-z0-9 ]{{0,18}}?)
 # anything more than 'open/close <app>' is Hermes' job (search terms, channels, latest video, settings ...)
 _QUICK_NOT = re.compile(r"(에서|검색|최신|채널|영상|동영상|숏츠|쇼츠|노래|음악|뉴스|볼륨|소리|목소리|화면|컴퓨터|피씨|"
                         r"모니터|불|알림|와이파이|블루투스|이거|그거|저거|거기|다시|전부|모두|다|"
+                        # '방금 켰던 앱을 꺼 줘' is not an app called '방금 켰던 앱' (11-24): which one is Hermes' job
+                        r"방금|아까|켰던|열었던|틀었던|^(이|그|저)\s|창$|"
                         r"열고|켜고|틀고|닫고|끄고|하고|그리고|랑|및|,)")      # two things at once: Hermes
 
 
