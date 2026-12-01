@@ -26,6 +26,7 @@ from hv_tts import (  # noqa: F401  (hermes_voice.X keeps working for every name
     _NATIVE_TO_SINO, _SENT_END, _SENT_END_FINAL, _TOOL_MARKUP, _edge_synthesize, _sino_unit,
     _speech_cache, _supertonic, _supertonic_engine)
 from hv_understand import *  # noqa: F401,F403
+import hv_localmodels
 from hv_understand import (  # noqa: F401  (hermes_voice.X keeps working for every name)
     _ACTION_REQ, _ACTION_REQUEST, _AFFIRMATIVE, _API_IN, _APPROVAL_KIND_KO, _APPROVE_NO,
     _APPROVE_WHY, _APPROVE_YES, _APPROVE_YES_CLEAR, _BACKCHANNEL, _COMMAND_ENDINGS, _COMPLAINT,
@@ -89,6 +90,10 @@ class HermesVoice:
         self.last_tier = 0
         # media keys, timers/alarms/reminders, voice notes: answered by the app itself (extras.py)
         self.extras = extras.Extras(self, log)
+        # local model servers only while needed: stopped after local_idle_min minutes unused (Bonsai held 11 GB
+        # VRAM + 9 GB RAM idle); started again on the next request that goes to them
+        self.local_stop = threading.Event()
+        threading.Thread(target=hv_localmodels.idle_watch, args=(self.local_stop,), daemon=True).start()
         self.session_turns = 0          # turns in the current Hermes conversation (capped: conversation_max_turns)
         self.last_reject_t = 0.0        # when a phrase was last ignored as 'not the user'
         self.auto_escalate = False      # an error happened and an escalation preset exists
@@ -1787,6 +1792,17 @@ class HermesVoice:
                 tier = cloud
         while True:
             m, top = ladder[tier], tier == len(ladder) - 1
+            if not top and hv_localmodels.managed(m["provider"]) and not hv_localmodels.healthy(m["provider"]):
+                # stopped for being idle (or never started): start it now, tell the user why there's a wait
+                self.say(f"{m['spoken']} 모델을 켜고 있어요. 잠깐만요.")
+                self.set_state(THINKING, "🔌 로컬 모델 켜는 중…")
+                why = hv_localmodels.ensure_up(m["provider"], game=running_game())
+                if why:
+                    log.warning("local model %s could not start (%s) - %s answers", m["model"], why,
+                                ladder[tier + 1]["model"])
+                    self.say(f"{why}. {ladder[tier + 1]['spoken']}가 대신 답할게요.")
+                    tier += 1
+                    continue
             if not top and not local_server_up(m["provider"]):
                 # 2026-12-02 00:15-00:20: the 9B server was off and every request waited 120 s for nothing
                 log.warning("local model %s not running - skipping to %s: %s", m["model"], ladder[tier + 1]["model"],
@@ -1836,10 +1852,15 @@ class HermesVoice:
             self.turn_note, self.rung_system = note, "\n\n".join(fixed)
             sid = session_id if tier == 0 else f"{session_id}-{m.get('tag') or tier}"
             log.info("model tier %d (%s) for: %s", tier, m["model"], request[:80])
+            local = hv_localmodels.managed(m["provider"])
+            if local:
+                hv_localmodels.mark_use(m["provider"], busy=True)    # never stopped for idleness mid-turn
             try:
                 answer = self.run_turn(request, sid)
             finally:
                 self.model_override, self.can_step_up, self.rung_system = None, False, ""
+                if local:
+                    hv_localmodels.mark_use(m["provider"], busy=False)
             stepped = self.step_up_requested or self.turn_failed
             if stepped and not top and not self.interrupt.is_set() and not self.detached:
                 reason = "어렵다고 넘겼다" if self.step_up_requested else "처리하다 실패했다"

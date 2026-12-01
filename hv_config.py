@@ -120,6 +120,8 @@ DEFAULTS = {
     # pushes back on its answer, the same request goes one model up. Each runs in its own Hermes conversation
     # (a conversation keeps the model it started with) and is told what happened before.
     "step_up_enabled": True,
+    "local_autostart": True,        # start Bonsai / the 9B when a request needs it...
+    "local_idle_min": 20,           # ...and stop it after this many minutes unused (0 = never)
     "web_to_cloud": True,           # a local voice model hands news / web search to the first cloud model
     "tool_loop_same": 6,            # the same tool call this many times in a row = a loop: stop the turn
     "tool_loop_max": 40,            # ...or this many tool calls in one voice turn
