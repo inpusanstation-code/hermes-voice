@@ -753,7 +753,8 @@ class HermesVoice:
             self.barge_in()
             return
         decision = barge_intent(text)
-        if decision == "interrupt" and su < CONFIG["speaker_accept_sim"] and not is_directed_at_us(text):
+        if decision == "interrupt" and su < CONFIG["speaker_accept_sim"] and not is_directed_at_us(text) \
+                and not (self.awaiting_model and voice_model_choice(text, awaiting=True)):
             # 18:33-18:34: four TV lines in a voice close to the user's ('가축이라서 그렇다고요', '군대 모습이 있길래…')
             # each cut off '에너지 섹터 뉴스 정리해 줘'. While we work, only a command, a correction, a stop or words
             # said to us interrupt; TV chatter is dropped and the work goes on.
@@ -1581,12 +1582,31 @@ class HermesVoice:
                 self.set_voice_model(None)
                 self.say("이제 음성 대화는 다시 로컬 모델로 대답할게요.")
             return True
+        everywhere = bool(re.search(r"(전체|디스코드|글로벌|모든\s?곳|헤르메스\s?전체|다\s?같이)", text))
+        pick = None if everywhere else voice_model_choice(text, awaiting=self.awaiting_model)
+        if pick:                                     # a voice model by name: 본사이 / 지휘자 9B / 하이쿠 / 소네트 / 오퍼스
+            self.awaiting_model = False
+            if voice_model_key() == f"{pick['provider']}/{pick['model']}":
+                self.say(f"이미 {pick['spoken']}로 대답하고 있어요.")
+                return True
+            self.set_voice_model(pick)
+            down = pick["provider"] in _LOCAL_PROVIDERS and not local_server_up(pick["provider"])
+            self.say(f"이제 음성 대화는 {pick['spoken']}로 대답할게요."
+                     + (" 그런데 지금 그 서버가 꺼져 있어서, 켜기 전까지는 클로드 하이쿠가 대신 답해요." if down else ""))
+            return True
         cmd = model_command(text, awaiting=self.awaiting_model)
         self.awaiting_model = False
         if cmd is None:
             return False
         action, arg = cmd
-        everywhere = bool(re.search(r"(전체|디스코드|글로벌|모든\s?곳|헤르메스\s?전체|다\s?같이)", text))
+        if action in ("list", "report") and not everywhere:
+            # the voice models, not every model Hermes knows (00:38 read out Fable 5.1, Gemini, GPT...)
+            self.say(f"지금 음성 대화는 {voice_model_spoken()}로 대답하고 있어요.")
+            if action == "list":
+                self.say("고를 수 있는 건 " + ", ".join(m["spoken"] for _, m in VOICE_CHOICES)
+                         + "예요. 바꿀 모델을 말해 주세요.")
+                self.awaiting_model = True
+            return True
         if action in ("list", "report"):
             data = run_switch_model("list", "--json")
             if not data:

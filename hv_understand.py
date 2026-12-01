@@ -231,6 +231,42 @@ _MODEL_PROVIDER = r"(클로드|앤트로픽|엔트로픽|코파일럿|깃허브|
 _MODEL_FAMILY = r"(오퍼스|오푸스|소네트|소넷|하이쿠|페이블|플래시|플래쉬|아르곤|젬마|제마|큐웬|퀜|큐엔|지피티|키미)"
 
 
+# The voice models the user can pick by name (2026-12-02 00:39: '본사이로 하라고' was offered Claude 4.x models from
+# Hermes' global list instead). The recognizer hears 본사이 as '본 사이로', '본사일로', '본사유', '본사에'.
+_NOTE_9B = r"C:\Users\incho\Documents\claude code\new-model\conductor_train\coach_live.md"
+_SUB = "claude-subscription-directsdk-experimental"
+VOICE_CHOICES = [
+    (r"(본\s?사[이일유에]|분재|본사이|bonsai)",
+     {"provider": "bonsai", "model": "bonsai", "spoken": "로컬 본사이 27B", "tag": "bonsai", "guides": True}),
+    (r"(지휘자|컨덕터|conductor|9\s?b|구\s?비)",
+     {"provider": "conductor-9b", "model": "conductor-9b", "spoken": "로컬 지휘자 9B", "tag": "9b", "guides": True,
+      "note_file": _NOTE_9B}),
+    (r"(하이쿠|하이퀴|하이크|haiku)",
+     {"provider": _SUB, "model": "claude-haiku-5-5[1m]", "spoken": "클로드 하이쿠 5.5", "tag": "haiku"}),
+    (r"(소네트|소넷|솔리트|sonnet)",
+     {"provider": _SUB, "model": "claude-sonnet-5-5[1m]", "spoken": "클로드 소네트 5.5", "tag": "sonnet"}),
+    (r"(오퍼스|오푸스|opus)",
+     {"provider": _SUB, "model": "claude-opus-5-5[1m]", "spoken": "클로드 오퍼스 5.5", "tag": "opus"}),
+]
+_NOT_MODEL_TALK = re.compile(r"(뉴스|소식|브리핑|정리|요약|검색|찾아|주가|주식|날씨|설명|회사|발표|출시)")
+
+
+def voice_model_choice(text: str, awaiting: bool = False) -> dict | None:
+    """'본사이로 바꿔', '하이쿠로 해' (or just '본사이로' while we wait for a pick) -> that voice model."""
+    t = (text or "").lower()
+    if _NOT_MODEL_TALK.search(t):
+        return None
+    hits = [m for pat, m in VOICE_CHOICES if re.search(pat, t)]
+    if len(hits) != 1:
+        return None
+    switch = re.search(r"(바꿔|바꾸|변경|로\s?해|으로\s?해|로\s?하|으로\s?하|써\s?줘|쓰자|로\s?가|모델)", t)
+    if not (awaiting or switch):
+        return None
+    if not awaiting and hits[0]["provider"] == "bonsai" and not re.search(r"(본\s?사이|bonsai|모델|바꿔)", t):
+        return None                                   # '본사에 해' alone could be about a head office
+    return dict(hits[0])
+
+
 def model_command(text: str, awaiting: bool = False) -> tuple[str, str | None] | None:
     """Hermes model switch by voice (like Discord's /model): ("list"|"report", None) | ("set", spoken name).
     Hand-over phrases ('클로드한테 넘겨/맡겨') stay with the escalation flow."""
@@ -247,10 +283,13 @@ def model_command(text: str, awaiting: bool = False) -> tuple[str, str | None] |
         return None
     if len(norm(t)) > 40:            # a model name buried in a long ramble (TV mixed in) is not a command
         return None
+    if _NOT_MODEL_TALK.search(t):    # '최근 엔트로픽 뉴스 브리핑해줘' while a pick was awaited (00:38:56)
+        return None
     named = re.search(_MODEL_PROVIDER, t) or re.search(_MODEL_FAMILY, t)
     modelish = re.search(r"(모델|엔진|인공지능|ai|에이아이|두뇌)", t, re.I)
-    if modelish and re.search(r"(지금|현재)", t) and re.search(r"(뭐|무슨|어떤|뭘|누구)", t) and not named:
-        return "report", None
+    asks_list = re.search(r"(목록|리스트|종류|뭐뭐|있어|있나|있니|골라|고를|선택|바꿀수)", t)
+    if modelish and not named and not asks_list and re.search(r"(지금|현재|이름|너|니가|네가|무슨|뭐니|뭐야|뭐냐|누구)", t):
+        return "report", None        # '너 모델 이름이 뭐니' (00:37): one line, not the whole list (00:38)
     if modelish and re.search(r"(뭐|뭘|어떤|목록|리스트|종류|있어|있나|알려|골라|선택)", t) and not named:
         return "list", None
     if named and (modelish or awaiting or re.search(r"(바꿔|바꾸|변경|교체|로해|으로해|로가|써줘|쓰자|쓸래|로돌려|으로돌려)", t)):
