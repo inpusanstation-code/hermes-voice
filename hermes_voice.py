@@ -2442,6 +2442,11 @@ class HermesVoice:
             log.warning("background job %s failed: %s", job.id, job.error)
             self.say(f"아까 '{what}' 작업은 오류로 끝났어요. {explain_error(job.error)}")
             return
+        if _ERRORISH.match(answer or ""):
+            # Hermes answered with its own error text ('custom didn't respond in time...', 00:19:58): explain it
+            log.warning("background job %s ended in an error reply: %s", job.id, answer[:200])
+            self.say(f"아까 '{what}' 작업은 답을 받지 못했어요. {explain_error(answer)}")
+            return
         core = norm(re.sub(r"(죄송합니다|죄송해요|네|알겠습니다|알겠어요)[.,!]?", "", answer))
         if len(core) <= 4:
             log.warning("background job %s: no real answer (%r)", job.id, answer[:60])

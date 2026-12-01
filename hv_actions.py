@@ -9,6 +9,7 @@ from hv_audio import *  # noqa: F401,F403
 from hv_asr import *  # noqa: F401,F403
 from hv_tts import *  # noqa: F401,F403
 from hv_understand import *  # noqa: F401,F403
+from hv_understand import _LOCAL_PROVIDERS  # noqa: F401
 
 ESCALATE_PY = HERMES_HOME / "scripts" / "escalate.py"
 ESCALATION_DEFAULTS = HERMES_HOME / "escalations" / "defaults.json"     # shared with Hermes' skill
@@ -89,6 +90,8 @@ _ERROR_EXPLANATIONS = [   # (pattern in the raw error, plain-language cause + wh
     (r"timed? ?out|timeout",
      "헤르메스 응답이 너무 오래 걸려서 중간에 끊겼어요. 로컬 모델이 디스코드 같은 다른 요청을 처리하느라 바빴을 수 "
      "있어요. 잠시 후에 다시 말해 주세요."),
+    (r"didn't respond in time|temporarily unavailable|provider said|connection error",
+     "모델 서버가 제때 답하지 않았어요. 잠깐 바빴거나 꺼져 있었을 수 있어요. 잠시 후에 다시 말해 주세요."),
     (r"hex",
      "음성을 글자로 바꾸는 헥스가 응답하지 않아요. 헥스 받아쓰기를 동시에 쓰고 있었다면 잠깐 멈추고 다시 말해 주세요."),
 ]
@@ -122,6 +125,11 @@ def explain_error(raw: object) -> str:
     """Turn an exception / raw error text into what happened, why, and what to do — never the raw message."""
     text = f"{type(raw).__name__}: {raw}" if isinstance(raw, BaseException) else str(raw)
     log.warning("explaining error to user: %s", text[:500])
+    vm = CONFIG.get("voice_model") or {}
+    if vm.get("provider") in _LOCAL_PROVIDERS and not local_server_up(vm["provider"]):
+        # 2026-12-02 00:20: the 9B server was off and the user heard 'custom didn't respond in time...' in English
+        return (f"{vm.get('spoken') or '로컬 모델'} 서버가 꺼져 있어서 답을 못 받았어요. 서버를 켜거나, 설정에서 다른 "
+                "음성 모델을 고르면 돼요.")
     for pattern, explanation in _ERROR_EXPLANATIONS:
         if re.search(pattern, text, re.I):
             return explanation
@@ -136,7 +144,9 @@ def explain_error(raw: object) -> str:
             "원인을 확인해 볼까요?")
 
 
-_ERRORISH = re.compile(r"^\s*(❌|⚠️?|error\b|exception\b|traceback\b|api call failed)", re.I)
+# also Hermes' plain-English provider failures (2026-12-02 00:19-00:20: both were read aloud as they were)
+_ERRORISH = re.compile(r"^\s*(❌|⚠️?|error\b|exception\b|traceback\b|api call failed|provider said:|"
+                       r"\w+ didn't respond in time|.{0,40}temporarily unavailable)", re.I)
 
 
 def _echo_like(clause: str, S: str) -> bool:
