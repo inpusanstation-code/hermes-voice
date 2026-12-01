@@ -575,6 +575,7 @@ class HermesVoice:
                     continue
                 if not self.barge_ok or seg["done"].is_set() and seg.get("result") is None:
                     return
+                seg["peek"] = (text, len(audio))          # the untrimmed phrase so far, written down
                 t = re.sub(r"[.,!?~…]+", " ", text)
                 if barge_intent(t) == "stop" or is_oops_reaction(t) or is_not_called(t) or tail_stop(t):
                     log.info("early stop while the phrase goes on (%.1fs): %s", len(frames) * sec, text)
@@ -668,6 +669,12 @@ class HermesVoice:
             log.info("input: no words in %.1fs (%s)", len(audio) / ENGINE_RATE, exc)
             self.input_status("👂 듣고 있어요")
             return
+        peek = seg.get("peek")
+        if pre_text is None and peek and peek[1] >= 0.7 * len(raw) and \
+                len(norm(text)) < 0.7 * len(norm(peek[0])) and looks_like_request(peek[0]):
+            # 00:18:57 the peek heard '너 무슨 모델이야 지금'; the trimmed final audio (3.0 s) gave '너 뭐냐고 분들이'
+            log.info("final transcript lost words - using the earlier one: %r -> %r", text, peek[0])
+            text = peek[0]
         if pre_text is None and text and looks_like_request(text) and not is_not_called(text) \
                 and len(audio) >= 2 * ENGINE_RATE:
             # passed the plain voice check (no rescue) and is a real request: one more sample of the user's voice
@@ -1753,6 +1760,15 @@ class HermesVoice:
                 base_note = (base_note + " " + CONFIG["guide_done_note"].format(name=p["name"])).strip()
         while True:
             m, top = ladder[tier], tier == len(ladder) - 1
+            if not top and not local_server_up(m["provider"]):
+                # 2026-12-02 00:15-00:20: the 9B server was off and every request waited 120 s for nothing
+                log.warning("local model %s not running - skipping to %s: %s", m["model"], ladder[tier + 1]["model"],
+                            request[:60])
+                if time.time() - getattr(self, "local_down_said_at", 0) > 600:
+                    self.local_down_said_at = time.time()
+                    self.say(f"{m['spoken']} 서버가 꺼져 있어서 {ladder[tier + 1]['spoken']}가 대신 답할게요.")
+                tier += 1
+                continue
             self.model_override = m if tier else None          # tier 0 = the voice model itself
             self.can_step_up = not top
             self.step_up_requested = self.turn_failed = False
@@ -1787,6 +1803,9 @@ class HermesVoice:
                     fixed.append(pc.shared_path(m["note_file"]).read_text(encoding="utf-8").strip())
                 except OSError as e:
                     log.warning("rung note %s not read: %s", m["note_file"], e)
+            if m["provider"] in _LOCAL_PROVIDERS:
+                # Bonsai mixed in 'past', 'ubuntu', '_WINDOWS', 'حب', '憋' (2026-12-02 tests): it is read aloud
+                fixed.append(CONFIG["local_model_rule"])
             self.turn_note, self.rung_system = note, "\n\n".join(fixed)
             sid = session_id if tier == 0 else f"{session_id}-{m.get('tag') or tier}"
             log.info("model tier %d (%s) for: %s", tier, m["model"], request[:80])

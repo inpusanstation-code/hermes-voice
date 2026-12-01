@@ -120,6 +120,8 @@ DEFAULTS = {
     # pushes back on its answer, the same request goes one model up. Each runs in its own Hermes conversation
     # (a conversation keeps the model it started with) and is told what happened before.
     "step_up_enabled": True,
+    "local_model_rule": ("[음성 답변 언어 규칙: 반드시 자연스러운 한국어로만 답해라. 영어 단어, 한자, 일본어, 아랍어 같은 다른 글자를 "
+                         "섞지 마라. 외래어와 제품 이름은 한글로 소리 나는 대로 써라(예: 우분투, 윈도우, 리눅스 민트).]"),
     "voice_model_ladder": [
         {"provider": "claude-subscription-directsdk-experimental", "model": "claude-haiku-5-5[1m]",
          "spoken": "클로드 하이쿠 5.5", "tag": "haiku"},

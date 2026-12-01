@@ -22,6 +22,11 @@ MEMORY_OPTIONS = [("매번 새 대화", 0), ("30분", 30), ("1시간", 60), ("3�
 # the model that answers the VOICE conversation (Discord etc. keep Hermes' own model)
 VOICE_MODELS = [
     ("헤르메스 기본 (로컬 스트라타 큐웬)", None),
+    ("로컬 본사이 2.5 27B (무료, 어려우면 클로드로)",
+     {"provider": "bonsai", "model": "bonsai", "spoken": "로컬 본사이 27B", "tag": "bonsai", "guides": True}),
+    ("로컬 지휘자 9B (직접 학습한 모델, 어려우면 클로드로)",
+     {"provider": "conductor-9b", "model": "conductor-9b", "spoken": "로컬 지휘자 9B", "tag": "9b", "guides": True,
+      "note_file": r"C:\Users\incho\Documents\claude code\new-model\conductor_train\coach_live.md"}),
     ("클로드 구독 · 하이쿠 5.5 (빠름, 어려우면 상위 모델로)",
      {"provider": "claude-subscription-directsdk-experimental", "model": "claude-haiku-5-5[1m]", "spoken": "클로드 하이쿠 5.5",
       "tag": "haiku"}),

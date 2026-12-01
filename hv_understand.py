@@ -3,6 +3,8 @@
 """
 from __future__ import annotations
 
+import socket
+
 from hv_config import *  # noqa: F401,F403
 from hv_state import *  # noqa: F401,F403
 from hv_audio import *  # noqa: F401,F403
@@ -259,7 +261,7 @@ def model_command(text: str, awaiting: bool = False) -> tuple[str, str | None] |
 
 
 SWITCH_MODEL_PY = HERMES_HOME / "scripts" / "switch_model.py"
-_LOCAL_PROVIDERS = {"strata", "ollama-local", "llamacpp", "conductor-9b"}
+_LOCAL_PROVIDERS = {"strata", "ollama-local", "llamacpp", "conductor-9b", "bonsai"}
 
 
 def voice_model_key() -> str:
@@ -274,6 +276,46 @@ def voice_model_spoken() -> str:
     return (vm.get("spoken") or vm.get("model")) if vm else "헤르메스 기본 로컬 모델"
 
 
+_provider_urls: dict = {"mtime": None, "urls": {}}
+
+
+def local_server_up(provider: str) -> bool:
+    """Is a local model provider's server listening? 2026-12-02 00:15-00:20: the 9B server (port 8082) was not
+    running, and every request waited 120 s for nothing ('Hermes stalled', then 'custom didn't respond in time').
+    True when unknown (not local, no address in Hermes' config, Hermes on another machine)."""
+    if provider not in _LOCAL_PROVIDERS:
+        return True
+    from urllib.parse import urlparse
+    if (urlparse(CONFIG["api_url"]).hostname or "") not in ("127.0.0.1", "localhost"):
+        return True                                       # Hermes runs elsewhere: its localhost is not ours
+    cfg = HERMES_HOME / "config.yaml"
+    try:
+        mtime = cfg.stat().st_mtime
+        if _provider_urls["mtime"] != mtime:
+            urls, cur = {}, None
+            for line in cfg.read_text(encoding="utf-8").splitlines():
+                m = re.match(r"^  ([\w.-]+):\s*$", line)
+                if m:
+                    cur = m.group(1)
+                m = re.match(r"^    base_url:\s*[\"']?([^\"'\s]+)", line)
+                if m and cur:
+                    urls[cur] = m.group(1)
+            _provider_urls.update(mtime=mtime, urls=urls)
+    except OSError:
+        return True
+    url = _provider_urls["urls"].get(provider)
+    if not url:
+        return True
+    u = urlparse(url)
+    if u.hostname not in ("127.0.0.1", "localhost"):
+        return True
+    try:
+        with socket.create_connection((u.hostname, u.port or 80), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 def model_ladder() -> list[dict] | None:
     """The step-up models from the voice model upward (Haiku -> Sonnet -> Opus), or None when step-up is off or
     the voice model is not on the ladder."""
@@ -284,6 +326,11 @@ def model_ladder() -> list[dict] | None:
         return None
     i = next((k for k, m in enumerate(ladder) if m["model"] == vm.get("model") and m["provider"] == vm.get("provider")),
              None)
+    if i is None and vm.get("provider") in _LOCAL_PROVIDERS:
+        # another local model picked in settings (Bonsai is the ladder's first rung; the 9B can be chosen instead):
+        # it takes the local rung's place, the Claude rungs above stay
+        cloud = [m for m in ladder if m["provider"] not in _LOCAL_PROVIDERS]
+        return [vm] + cloud if cloud else None
     return ladder[i:] if i is not None and len(ladder) - i > 1 else None
 
 
@@ -888,7 +935,7 @@ def is_reply_like(text: str) -> bool:
                 or is_stop_request(cleaned) or _REPLY_START.match(n) or quick_pc_command(cleaned))
 
 
-_TO_US = re.compile(r"(너|니가|네가|너가|헤르메스|티비|tv|텔레비|말고|아니라|틀렸|잘못|그게\s?아니|다시\s?(해|말|찾)|"
+_TO_US = re.compile(r"(너|니가|네가|너가|헤르메스|티비|티브이|티뷔|tv|텔레비|말고|아니라|틀렸|잘못|그게\s?아니|다시\s?(해|말|찾)|"
                     r"끊지|멈춰|그만|잠깐|계속|더\s?자세히)", re.I)
 _POLITE_CLAUSE_END = re.compile(r"(요|습니다|니다|세요|죠)[.?!]*$")
 
