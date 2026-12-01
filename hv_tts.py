@@ -157,6 +157,7 @@ def has_batchim(word: str) -> bool:
     return "가" <= ch <= "힣" and (ord(ch) - 0xAC00) % 28 != 0
 
 
+_GLUED_LATIN = re.compile(r"(?<=[가-힣])[a-z]{2,8}(?![A-Za-z0-9])")
 _FOREIGN_SCRIPT = re.compile(r"[؀-ۿ֐-׿Ѐ-ӿ぀-ヿ一-鿿฀-๿]+")
 
 
@@ -167,6 +168,7 @@ def synthesize(text: str, voice: tuple[str, str] | None = None) -> np.ndarray:
             tts, style = _supertonic_engine(voice_id)
             # a local model slips in stray scripts ('4초 حب·4초呼', '7초憋혀'): the Korean voice can't read them
             text = re.sub(r"\s{2,}", " ", _FOREIGN_SCRIPT.sub("", text)).strip() or text
+            text = _GLUED_LATIN.sub("", text)     # '6주 미지wen' (Bonsai, 2026-12-02): lower-case junk glued to Korean
             spoken = ko_normalize.normalize(text)          # 18GB -> 십팔 기가바이트, CPU -> 씨피유
             if spoken != text:
                 log.info("tts normalize: %s -> %s", text, spoken)

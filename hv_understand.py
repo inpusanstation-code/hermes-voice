@@ -355,6 +355,22 @@ def local_server_up(provider: str) -> bool:
         return False
 
 
+_WEB_WORDS = re.compile(r"(뉴스|소식|브리핑|헤드라인|속보|검색|알아\s?봐|알아\s?봐\s?줘|최신|요즘\s?.{0,12}(어때|뭐|있어)|"
+                        r"최근\s?.{0,12}(발표|출시|소식|동향|이슈|업데이트)|주가|시세|환율|코인|비트코인|증시|나스닥|코스피|"
+                        r"맛집|근처|주변|가볼\s?만|경기\s?결과|스코어|순위|개봉|공연|가격|얼마야|리뷰|평점|"
+                        r"찾아\s?(봐|줘|보|달))")
+_LOCAL_TASK = re.compile(r"(파일|폴더|메모장|메모|프로그램|앱|창|탭|바탕화면|다운로드\s?폴더|문서\s?폴더|내\s?컴퓨터|피씨|PC)", re.I)
+
+
+def needs_web(request: str) -> bool:
+    """News, web search, prices, places: a local model summarises tens of thousands of characters of results
+    badly (Bonsai 2026-12-02: '클레익스', 'IPO 로우드', '케이지우드 어크', '미지wen'). '파일 찾아줘' stays local."""
+    t = (request or "").split("[")[0]
+    if not _WEB_WORDS.search(t):
+        return False
+    return not (_LOCAL_TASK.search(t) and re.search(r"찾아", t) and not re.search(r"(뉴스|소식|검색)", t))
+
+
 def model_ladder() -> list[dict] | None:
     """The step-up models from the voice model upward (Haiku -> Sonnet -> Opus), or None when step-up is off or
     the voice model is not on the ladder."""

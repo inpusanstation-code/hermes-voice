@@ -120,8 +120,13 @@ DEFAULTS = {
     # pushes back on its answer, the same request goes one model up. Each runs in its own Hermes conversation
     # (a conversation keeps the model it started with) and is told what happened before.
     "step_up_enabled": True,
+    "web_to_cloud": True,           # a local voice model hands news / web search to the first cloud model
+    "tool_loop_same": 6,            # the same tool call this many times in a row = a loop: stop the turn
+    "tool_loop_max": 40,            # ...or this many tool calls in one voice turn
     "local_model_rule": ("[음성 답변 언어 규칙: 반드시 자연스러운 한국어로만 답해라. 영어 단어, 한자, 일본어, 아랍어 같은 다른 글자를 "
-                         "섞지 마라. 외래어와 제품 이름은 한글로 소리 나는 대로 써라(예: 우분투, 윈도우, 리눅스 민트).]"),
+                         "섞지 마라. 외래어와 제품 이름은 한글로 소리 나는 대로 써라(예: 우분투, 윈도우, 리눅스 민트). "
+                         "자주 나오는 이름의 바른 표기: 앤트로픽, 클로드, 페이블, 미토스, 하이쿠, 소네트, 오퍼스, 오픈에이아이, "
+                         "구글 딥마인드.]"),
     "voice_model_ladder": [
         {"provider": "claude-subscription-directsdk-experimental", "model": "claude-haiku-5-5[1m]",
          "spoken": "클로드 하이쿠 5.5", "tag": "haiku"},

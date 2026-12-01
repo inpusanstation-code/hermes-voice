@@ -106,6 +106,7 @@ _ASR_FIXES = [
     (re.compile(r"매우\s?(짱|장)(?=\s?(을|좀|켜|열|꺼|닫))"), "메모장"),
     (re.compile(r"매우\s?장쾌적"), "메모장 켜줘"),
     (re.compile(r"오빠스|오푸스"), "오퍼스"),
+    (re.compile(r"(인트로픽|인트로핑|엔트로핑|엔트롭닉|앤트롭릭|엔트롭릭|인투픽|안트로픽|앤쓰로픽|엔쓰로픽)"), "앤트로픽"),
     (re.compile(r"닫더라고"), "닫으라고"),                 # a command to the assistant, not a story
     (re.compile(r"헤르메즈|허르메스"), "헤르메스"),
     (re.compile(r"(?<![가-힣])유폴(?=\s|$|[.,?!]|채널|의|에서)"), "위폴"),   # the user's channel, misheard (03:22, 04:13 logs)

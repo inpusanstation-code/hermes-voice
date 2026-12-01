@@ -106,7 +106,13 @@ _WORDS = {  # lower-case english -> Korean reading (common in this setup)
     "test": "테스트", "api": "에이피아이", "ai": "에이아이", "llm": "엘엘엠", "tts": "티티에스",
     "stt": "에스티티", "vram": "브이램", "ram": "램", "ssd": "에스에스디", "hdd": "에이치디디",
     "cpu": "씨피유", "gpu": "지피유", "os": "오에스", "pc": "피씨", "tv": "티비", "lg": "엘지",
+    "anthropic": "앤트로픽", "fable": "페이블", "mythos": "미토스", "haiku": "하이쿠", "sonnet": "소네트",
+    "opus": "오퍼스", "bonsai": "본사이", "copilot": "코파일럿", "deepmind": "딥마인드", "meta": "메타",
 }
+# Korean spellings a model gets wrong (2026-12-02 00:46: '앤트롭릭', '인투픽' for Anthropic)
+_KO_NAME_FIXES = [
+    (re.compile(r"(앤트롭릭|엔트롭릭|엔트롭닉|인투픽|인트로픽|안트로픽|앤쓰로픽|엔쓰로픽|엔트로픽)"), "앤트로픽"),
+]
 
 
 def _spell(word: str) -> str:
@@ -229,6 +235,8 @@ _RULES = [
 
 
 def normalize(text: str) -> str:
+    for pattern, repl in _KO_NAME_FIXES:
+        text = pattern.sub(repl, text)
     for pattern, repl in _RULES:
         text = pattern.sub(repl, text)
     text = re.sub(r"\s*[~∼]\s*", "에서 ", text)                  # any range left over

@@ -1778,6 +1778,13 @@ class HermesVoice:
                 out = guide_cli("--result", p["name"], "1", f"사용자: {request.split('[')[0].strip()[:80]}")
                 log.info("guide %s marked worked: %s", p["name"], out)
                 base_note = (base_note + " " + CONFIG["guide_done_note"].format(name=p["name"])).strip()
+        if tier == 0 and ladder[0]["provider"] in _LOCAL_PROVIDERS and CONFIG.get("web_to_cloud", True) \
+                and needs_web(request):
+            cloud = next((k for k, x in enumerate(ladder) if x["provider"] not in _LOCAL_PROVIDERS), None)
+            if cloud is not None:                       # news / search: straight to the first cloud model (Haiku)
+                log.info("news/search request - %s instead of %s: %s", ladder[cloud]["model"], ladder[0]["model"],
+                         request[:60])
+                tier = cloud
         while True:
             m, top = ladder[tier], tier == len(ladder) - 1
             if not top and not local_server_up(m["provider"]):
@@ -2074,6 +2081,24 @@ class HermesVoice:
                         speak_or_hold(s)
                 elif kind == "tool":                                  # "지도에서 찾아볼게요." once per kind
                     voice["tool_calls"] += 1
+                    # A model stuck in a loop: Bonsai ran the same terminal command 100+ times (2026-12-02 00:58-01:05)
+                    # and Hermes' guard only counts failures. Same call again and again, or far too many: stop the turn
+                    # (closing the stream interrupts Hermes) and hand it to the next model.
+                    sig = str(payload)[:300]
+                    voice["same"] = voice.get("same", 0) + 1 if sig == voice.get("last_sig") else 1
+                    voice["last_sig"] = sig
+                    if voice["same"] >= CONFIG["tool_loop_same"] or voice["tool_calls"] > CONFIG["tool_loop_max"]:
+                        log.warning("tool loop (%d calls, %d the same in a row): stopping this turn: %s",
+                                    voice["tool_calls"], voice["same"], sig[:120])
+                        self.turn_failed = True                       # -> the next model gets the request
+                        resp = self.http_resp
+                        if resp is not None:
+                            try:
+                                resp.close()                          # disconnect = Hermes interrupts the turn
+                            except Exception:
+                                pass
+                        answer, pending = [], ""                      # nothing from the stuck turn is spoken
+                        break
                     if guard is not None and re.search(r"web_(search|extract)|browser", str(payload.get("tool", ""))):
                         guard.web_used()
                     if CONFIG.get("hermes_tidy_line"):                # the text after a tool is a new message:
